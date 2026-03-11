@@ -63,9 +63,9 @@ def sweep():
     base_ref = evaluate_perplexity(model, tokenizer, ref_texts, max_seq_len=256, device=device)
     print(f"Baseline: med={base_med:.1f}, ref={base_ref:.1f}")
 
-    # First: train S1 once and measure the raw penalty magnitude at lambda=1
-    # to understand what lambda range to search
-    print("\n=== Calibration: measuring raw EWC penalty magnitude ===")
+    # Calibration: train S1, compute Fisher, then do a few S2 steps
+    # to measure what EWC penalty looks like AFTER weights have moved
+    print("\n=== Calibration: measuring EWC penalty after training ===")
     model.load_state_dict(base_state); model.gradient_checkpointing_enable()
     cfg = ExperimentConfig(); cfg.training.ewc_lr = 1e-7; cfg.training.ewc_lambda = 1.0
     cal_ewc = EWCTrainer(model, tokenizer, cfg, device=device)
@@ -73,25 +73,30 @@ def sweep():
     fisher_dl = make_dataloader(medical.train_texts[:200], tokenizer, max_length=256, batch_size=4, shuffle=False)
     cal_ewc.compute_fisher(fisher_dl, n_samples=50)
 
-    # Measure raw penalty (lambda=1) after a few legal training steps
+    # Train a few steps on legal so weights actually move from anchor
     cal_ewc.optimizer = cal_ewc._build_optimizer()
-    model.train()
-    batch = next(iter(legal_dl))
-    batch = {k: v.to(device) for k, v in batch.items()}
-    outputs = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"], labels=batch["labels"])
-    ce_loss = outputs.loss.item()
-    raw_ewc = cal_ewc._compute_ewc_loss().item()
-    print(f"  CE loss: {ce_loss:.4f}")
-    print(f"  Raw EWC penalty (lambda=1): {raw_ewc:.2e}")
-    print(f"  To match CE, need lambda ≈ {ce_loss / max(raw_ewc, 1e-20):.2e}")
+    short_s2 = StageConfig(name="legal_cal", epochs=1, batch_size=4, gradient_accumulation_steps=4)
+    cal_result = cal_ewc.train_stage(legal_dl, short_s2)
 
-    # Now sweep LR × lambda
-    # Target: EWC loss should be ~10-50% of CE loss
-    target_ratio = ce_loss * 0.25 / max(raw_ewc, 1e-20)
-    lambdas = [target_ratio * 0.1, target_ratio * 0.5, target_ratio, target_ratio * 2, target_ratio * 10]
+    # Now measure what the penalty is after full S2 training
+    raw_ewc = cal_ewc._compute_ewc_loss().item()
+    ce_loss = cal_result["loss"]
+    print(f"  CE loss after S2: {ce_loss:.4f}")
+    print(f"  Raw EWC penalty after S2 (lambda=1): {raw_ewc:.2e}")
+    if raw_ewc > 0:
+        print(f"  To make EWC = 25% of CE, need lambda ≈ {ce_loss * 0.25 / raw_ewc:.2e}")
+
+    # Compute target lambda so EWC penalty is ~25% of CE
+    if raw_ewc > 1e-30:
+        target_ratio = ce_loss * 0.25 / raw_ewc
+    else:
+        print("  WARNING: EWC penalty still zero, using fallback lambdas")
+        target_ratio = 1e8
+
+    lambdas = [target_ratio * 0.01, target_ratio * 0.1, target_ratio * 0.5, target_ratio, target_ratio * 5]
     lrs = [5e-8, 1e-7, 2e-7]
 
-    print(f"\n  Target lambda (25% of CE): {target_ratio:.2e}")
+    print(f"\n  Target lambda: {target_ratio:.2e}")
     print(f"  Lambda range: {[f'{l:.1e}' for l in lambdas]}")
 
     # Vanilla baselines
