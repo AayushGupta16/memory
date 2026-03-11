@@ -61,9 +61,11 @@ class TrainingConfig:
     # LoRA-specific
     lora_rank: int = 16
     lora_alpha: int = 32
+    lora_lr: float = 2e-4
 
     # EWC-specific
-    ewc_lambda: float = 1000.0
+    ewc_lambda: float = 5.0
+    ewc_lr: float = 2e-7
 
     # KL-specific
     kl_coeff: float = 0.1

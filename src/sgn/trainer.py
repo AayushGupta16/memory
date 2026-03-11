@@ -156,6 +156,11 @@ class EWCTrainer(SGNTrainer):
         self.fisher: dict[str, torch.Tensor] = {}
         self.prev_params: dict[str, torch.Tensor] = {}
 
+    def _build_optimizer(self) -> torch.optim.Optimizer:
+        params = [p for p in self.model.parameters() if p.requires_grad]
+        lr = self.config.training.ewc_lr or self.config.plasticity.lr_base
+        return torch.optim.AdamW(params, lr=lr, weight_decay=self.config.training.weight_decay)
+
     def compute_fisher(self, dataloader: DataLoader, n_samples: int = 200) -> None:
         """Compute diagonal Fisher information after a stage."""
         self.fisher = {}
@@ -285,9 +290,10 @@ class LoRATrainer:
         total = sum(p.numel() for p in self.model.parameters())
         print(f"  LoRA: {trainable:,} trainable / {total:,} total ({trainable/total*100:.2f}%)")
 
+        lora_lr = config.training.lora_lr or config.plasticity.lr_base * 10
         self.optimizer = torch.optim.AdamW(
             [p for p in self.model.parameters() if p.requires_grad],
-            lr=config.plasticity.lr_base * 10,
+            lr=lora_lr,
             weight_decay=config.training.weight_decay,
         )
 
