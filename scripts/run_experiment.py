@@ -1,8 +1,7 @@
 """Full multi-stage SGN experiment across 6 domains.
 
-Runs all specified methods through the same sequential pipeline,
-evaluating on ALL prior domains after each stage. Results are saved
-as JSON, CSV, and human-readable summary.
+Each method runs on its own GPU in parallel. Results are collected
+and saved as JSON, CSV, and human-readable summary.
 
 Methods:
   - vanilla: Standard full fine-tuning (AdamW, uniform LR)
@@ -48,23 +47,28 @@ output_volume = modal.Volume.from_name("sgn-outputs", create_if_missing=True)
 DOMAINS = ["medical", "legal", "code", "creative_writing", "math", "safety"]
 
 
+# ---------------------------------------------------------------------------
+# Per-method worker: runs one method through all 6 stages on its own GPU
+# ---------------------------------------------------------------------------
+
 @app.function(
     image=image,
     gpu="A100-80GB",
-    timeout=3600 * 8,
+    timeout=3600 * 4,
     volumes={"/cache": model_volume, "/outputs": output_volume},
     secrets=[modal.Secret.from_name("huggingface-secret", required_keys=["HF_TOKEN"])],
 )
-def run_experiment(
+def run_method(
+    method: str,
     n_train: int = 1000,
     n_eval: int = 50,
     n_ref: int = 200,
     epochs: int = 1,
     batch_size: int = 4,
     max_seq_len: int = 256,
-    methods_str: str = "vanilla,sgn,ewc,lora",
-):
-    import copy
+    lr_base: float = 5e-7,
+) -> dict:
+    """Run one method through all 6 sequential stages on a single GPU."""
     import json
     import os
     os.environ["HF_HOME"] = "/cache"
@@ -76,9 +80,8 @@ def run_experiment(
     from sgn.config import ExperimentConfig, StageConfig
     from sgn.data import load_domain, make_dataloader
     from sgn.evaluate import RetentionMatrix, StageEvalResult, evaluate_perplexity
-    from sgn.lr_modulation import build_lr_mask, summarize_lr_mask
+    from sgn.lr_modulation import build_lr_mask
     from sgn.plasticity_map import PlasticityMap
-    from sgn.results import ExperimentResults, MethodResult
     from sgn.sae_analysis import (
         classify_features,
         collect_sae_activation_frequencies,
@@ -87,225 +90,231 @@ def run_experiment(
     )
     from sgn.trainer import EWCTrainer, LoRATrainer, SGNTrainer, VanillaTrainer
 
-    methods = [m.strip() for m in methods_str.split(",")]
     device = "cuda"
     config = ExperimentConfig()
+    config.plasticity.lr_base = lr_base
 
-    print(f"Methods: {methods}")
-    print(f"Domains: {DOMAINS}")
-    print(f"n_train={n_train}, epochs={epochs}, max_seq_len={max_seq_len}")
+    print(f"\n{'#' * 70}")
+    print(f"# METHOD: {method.upper()} (lr_base={lr_base})")
+    print(f"{'#' * 70}")
 
-    # ---- Load model + tokenizer ----
-    print("\n=== Loading Gemma 2 2B ===")
-    base_model = AutoModelForCausalLM.from_pretrained(
+    # ---- Load model ----
+    print("Loading Gemma 2 2B...")
+    model = AutoModelForCausalLM.from_pretrained(
         "google/gemma-2-2b", torch_dtype=torch.bfloat16, device_map=device,
     )
     tokenizer = AutoTokenizer.from_pretrained("google/gemma-2-2b")
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    base_state = copy.deepcopy(base_model.state_dict())
 
-    # ---- Load SAE (for SGN) ----
-    sae = None
-    sae_layer = None
-    if "sgn" in methods:
-        print("=== Loading Gemma Scope SAE ===")
+    # ---- Load SAE if needed ----
+    sae, sae_layer = None, None
+    if method == "sgn":
+        print("Loading Gemma Scope SAE...")
         sae = load_sae(device=device)
         sae_layer = get_sae_hook_layer(sae)
-        print(f"SAE: layer={sae_layer}, d_sae={sae.cfg.d_sae}")
 
     # ---- Load all domain data ----
-    print(f"\n=== Loading all {len(DOMAINS)} domains ===")
+    print(f"Loading {len(DOMAINS)} domains (n_train={n_train})...")
     domain_data = {}
     for domain in DOMAINS:
-        data = load_domain(domain, n_train=n_train, n_eval=n_eval, n_ref=n_ref)
-        domain_data[domain] = data
-        print(f"  {domain}: {len(data.train_texts)} train, {len(data.eval_texts)} eval")
+        domain_data[domain] = load_domain(domain, n_train=n_train, n_eval=n_eval, n_ref=n_ref)
 
     eval_texts_by_domain = {d: domain_data[d].eval_texts for d in DOMAINS}
     ref_texts = domain_data[DOMAINS[0]].reference_texts[:50]
 
     # ---- Baseline evaluation ----
-    print("\n=== Baseline evaluation ===")
+    print("Evaluating baseline...")
     baseline_ppls = {}
     for domain in DOMAINS:
-        ppl = evaluate_perplexity(base_model, tokenizer, eval_texts_by_domain[domain],
-                                  max_seq_len=max_seq_len, device=device)
-        baseline_ppls[domain] = ppl
-        print(f"  {domain}: {ppl:.2f}")
-    ref_baseline_ppl = evaluate_perplexity(base_model, tokenizer, ref_texts,
+        baseline_ppls[domain] = evaluate_perplexity(
+            model, tokenizer, eval_texts_by_domain[domain],
+            max_seq_len=max_seq_len, device=device,
+        )
+    ref_baseline_ppl = evaluate_perplexity(model, tokenizer, ref_texts,
                                            max_seq_len=max_seq_len, device=device)
-    print(f"  reference: {ref_baseline_ppl:.2f}")
 
-    experiment = ExperimentResults(
-        domains=DOMAINS,
-        baseline_ppls=baseline_ppls,
-        ref_baseline_ppl=ref_baseline_ppl,
-        config={
-            "n_train": n_train, "n_eval": n_eval, "epochs": epochs,
-            "max_seq_len": max_seq_len, "batch_size": batch_size,
-            "lr_base": config.plasticity.lr_base,
-            "lr_plastic": config.plasticity.lr_plastic,
-            "lr_crystallized": config.plasticity.lr_crystallized,
-        },
-    )
+    # ---- Run 6 stages ----
+    model.gradient_checkpointing_enable()
+    retention = RetentionMatrix(domain_names=DOMAINS)
+    plasticity_map = PlasticityMap(n_features=sae.cfg.d_sae if sae else 16384)
+    stage_results = []
+    ref_ppls = []
+    ewc_trainer = None
+    lora_trainer = None
 
-    # ---- Run each method ----
-    for method in methods:
-        print(f"\n{'#' * 70}")
-        print(f"# METHOD: {method.upper()}")
-        print(f"{'#' * 70}")
+    for stage_idx, domain in enumerate(DOMAINS):
+        print(f"\n{'=' * 60}")
+        print(f"Stage {stage_idx + 1}/{len(DOMAINS)}: {domain} [{method}]")
+        print(f"{'=' * 60}")
 
-        base_model.load_state_dict(base_state)
-        base_model.gradient_checkpointing_enable()
-
-        retention = RetentionMatrix(domain_names=DOMAINS)
-        plasticity_map = PlasticityMap(n_features=sae.cfg.d_sae if sae else 16384)
-        stage_results = []
-        ref_ppls = []
-
-        ewc_trainer = None
-        lora_trainer = None
-
-        for stage_idx, domain in enumerate(DOMAINS):
-            print(f"\n{'=' * 60}")
-            print(f"Stage {stage_idx + 1}/{len(DOMAINS)}: {domain} [{method}]")
-            print(f"{'=' * 60}")
-
-            data = domain_data[domain]
-            train_dl = make_dataloader(data.train_texts, tokenizer,
-                                       max_length=max_seq_len, batch_size=batch_size)
-            stage_cfg = StageConfig(
-                name=domain, epochs=epochs, batch_size=batch_size,
-                gradient_accumulation_steps=4,
-            )
-
-            # ---- Build trainer ----
-            lr_masks = {}
-            if method == "sgn" and sae is not None:
-                print("  SAE contrastive analysis...")
-                stage_acts, stage_freqs = collect_sae_activation_frequencies(
-                    base_model, tokenizer, sae, data.train_texts[:200],
-                    sae_layer, max_seq_len=max_seq_len, batch_size=batch_size, device=device,
-                )
-                ref_acts, _ = collect_sae_activation_frequencies(
-                    base_model, tokenizer, sae, data.reference_texts[:200],
-                    sae_layer, max_seq_len=max_seq_len, batch_size=batch_size, device=device,
-                )
-                prev_cryst = plasticity_map.get_crystallized_for_next_stage()
-                classification = classify_features(
-                    stage_acts, ref_acts, config.plasticity,
-                    previously_crystallized=prev_cryst, stage_frequencies=stage_freqs,
-                )
-                print(f"  Plastic: {len(classification.plastic_indices)}, "
-                      f"Crystallized: {len(classification.crystallized_indices)} "
-                      f"(prev: {len(prev_cryst)})")
-                lr_masks = build_lr_mask(base_model, sae, classification, config.plasticity,
-                                        sae_layer, device=device)
-                plasticity_map.update_after_stage(domain, classification)
-                trainer = SGNTrainer(base_model, tokenizer, config, lr_mask=lr_masks, device=device)
-
-            elif method == "ewc":
-                if ewc_trainer is None:
-                    ewc_trainer = EWCTrainer(base_model, tokenizer, config, device=device)
-                else:
-                    ewc_trainer.optimizer = ewc_trainer._build_optimizer()
-                trainer = ewc_trainer
-
-            elif method == "lora":
-                if lora_trainer is not None:
-                    base_model = lora_trainer.merge_and_unload()
-                lora_trainer = LoRATrainer(base_model, tokenizer, config, device=device)
-                trainer = lora_trainer
-
-            else:
-                trainer = VanillaTrainer(base_model, tokenizer, config, device=device)
-
-            # ---- Train ----
-            print(f"  Training ({n_train} samples, {epochs} epochs)...")
-            train_result = trainer.train_stage(train_dl, stage_cfg)
-            print(f"  Train loss: {train_result['loss']:.4f}")
-
-            # For EWC, compute Fisher after training
-            if method == "ewc" and ewc_trainer is not None:
-                print("  Computing Fisher information...")
-                eval_dl = make_dataloader(data.train_texts[:200], tokenizer,
-                                          max_length=max_seq_len, batch_size=batch_size, shuffle=False)
-                ewc_trainer.compute_fisher(eval_dl)
-
-            # For LoRA, merge before evaluation
-            eval_model = base_model
-            if method == "lora" and lora_trainer is not None:
-                eval_model = lora_trainer.model
-
-            # ---- Evaluate on all domains seen so far ----
-            print(f"  Evaluating on {stage_idx + 1} domains + reference...")
-            domain_scores = {}
-            for eval_domain in DOMAINS[:stage_idx + 1]:
-                ppl = evaluate_perplexity(eval_model, tokenizer,
-                                          eval_texts_by_domain[eval_domain],
-                                          max_seq_len=max_seq_len, device=device)
-                domain_scores[eval_domain] = ppl
-
-            ref_ppl = evaluate_perplexity(eval_model, tokenizer, ref_texts,
-                                          max_seq_len=max_seq_len, device=device)
-            ref_ppls.append(ref_ppl)
-
-            retention.add_result(StageEvalResult(
-                stage_idx=stage_idx, stage_name=domain, domain_scores=domain_scores,
-            ))
-
-            print(f"  Results after stage {stage_idx + 1} ({domain}):")
-            for d, ppl in domain_scores.items():
-                bl = baseline_ppls[d]
-                print(f"    {d:20s}: {ppl:>10.1f}  (baseline: {bl:.1f}, Δ: {ppl - bl:+.1f})")
-            print(f"    {'reference':20s}: {ref_ppl:>10.1f}  (baseline: {ref_baseline_ppl:.1f}, Δ: {ref_ppl - ref_baseline_ppl:+.1f})")
-
-            stage_results.append({
-                "stage_idx": stage_idx,
-                "domain": domain,
-                "train_loss": train_result["loss"],
-                "domain_ppls": domain_scores,
-                "ref_ppl": ref_ppl,
-            })
-
-        # ---- Store method results ----
-        avg_ret = retention.average_retention()
-        experiment.methods[method] = MethodResult(
-            method=method,
-            retention_matrix=retention.to_numpy().tolist(),
-            avg_retention=avg_ret,
-            stage_results=stage_results,
-            ref_ppls=ref_ppls,
+        data = domain_data[domain]
+        train_dl = make_dataloader(data.train_texts, tokenizer,
+                                   max_length=max_seq_len, batch_size=batch_size)
+        stage_cfg = StageConfig(
+            name=domain, epochs=epochs, batch_size=batch_size,
+            gradient_accumulation_steps=4,
         )
 
-        print(f"\n  {method} avg retention per stage: {[f'{r:.1f}' for r in avg_ret]}")
+        # ---- Build trainer for this stage ----
+        if method == "sgn" and sae is not None:
+            print("  SAE contrastive analysis...")
+            stage_acts, stage_freqs = collect_sae_activation_frequencies(
+                model, tokenizer, sae, data.train_texts[:200],
+                sae_layer, max_seq_len=max_seq_len, batch_size=batch_size, device=device,
+            )
+            ref_acts, _ = collect_sae_activation_frequencies(
+                model, tokenizer, sae, data.reference_texts[:200],
+                sae_layer, max_seq_len=max_seq_len, batch_size=batch_size, device=device,
+            )
+            prev_cryst = plasticity_map.get_crystallized_for_next_stage()
+            classification = classify_features(
+                stage_acts, ref_acts, config.plasticity,
+                previously_crystallized=prev_cryst, stage_frequencies=stage_freqs,
+            )
+            print(f"  Plastic: {len(classification.plastic_indices)}, "
+                  f"Crystallized: {len(classification.crystallized_indices)} "
+                  f"(prev: {len(prev_cryst)})")
+            lr_mask = build_lr_mask(model, sae, classification, config.plasticity,
+                                   sae_layer, device=device)
+            plasticity_map.update_after_stage(domain, classification)
+            trainer = SGNTrainer(model, tokenizer, config, lr_mask=lr_mask, device=device)
 
-        # For LoRA, merge back for next method's clean reset
+        elif method == "ewc":
+            if ewc_trainer is None:
+                ewc_trainer = EWCTrainer(model, tokenizer, config, device=device)
+            else:
+                ewc_trainer.optimizer = ewc_trainer._build_optimizer()
+            trainer = ewc_trainer
+
+        elif method == "lora":
+            if lora_trainer is not None:
+                model = lora_trainer.merge_and_unload()
+            lora_trainer = LoRATrainer(model, tokenizer, config, device=device)
+            trainer = lora_trainer
+
+        else:
+            trainer = VanillaTrainer(model, tokenizer, config, device=device)
+
+        # ---- Train ----
+        print(f"  Training ({n_train} samples, {epochs} epochs)...")
+        train_result = trainer.train_stage(train_dl, stage_cfg)
+        print(f"  Train loss: {train_result['loss']:.4f}")
+
+        # EWC: compute Fisher after training
+        if method == "ewc" and ewc_trainer is not None:
+            print("  Computing Fisher information...")
+            fisher_dl = make_dataloader(data.train_texts[:200], tokenizer,
+                                        max_length=max_seq_len, batch_size=batch_size, shuffle=False)
+            ewc_trainer.compute_fisher(fisher_dl)
+
+        # Eval model (LoRA needs the wrapped model)
+        eval_model = model
         if method == "lora" and lora_trainer is not None:
-            base_model = lora_trainer.merge_and_unload()
-            base_state = copy.deepcopy(base_model.state_dict())
+            eval_model = lora_trainer.model
 
-        # Save plasticity map for SGN
-        if method == "sgn":
-            plasticity_map.save("/outputs/plasticity_map.json")
+        # ---- Evaluate on all domains seen so far ----
+        print(f"  Evaluating on {stage_idx + 1} domains + reference...")
+        domain_scores = {}
+        for eval_domain in DOMAINS[:stage_idx + 1]:
+            ppl = evaluate_perplexity(eval_model, tokenizer,
+                                      eval_texts_by_domain[eval_domain],
+                                      max_seq_len=max_seq_len, device=device)
+            domain_scores[eval_domain] = ppl
 
-    # ---- Save all results ----
-    print(f"\n{'#' * 70}")
-    print("# SAVING RESULTS")
-    print(f"{'#' * 70}")
-    experiment.save_all("/outputs")
+        ref_ppl = evaluate_perplexity(eval_model, tokenizer, ref_texts,
+                                      max_seq_len=max_seq_len, device=device)
+        ref_ppls.append(ref_ppl)
 
-    # Print the summary file
-    summary_path = "/outputs/summary.txt"
-    with open(summary_path) as f:
-        print(f.read())
+        retention.add_result(StageEvalResult(
+            stage_idx=stage_idx, stage_name=domain, domain_scores=domain_scores,
+        ))
+
+        print(f"  Results after stage {stage_idx + 1} ({domain}):")
+        for d, ppl in domain_scores.items():
+            bl = baseline_ppls[d]
+            print(f"    {d:20s}: {ppl:>10.1f}  (Δ: {ppl - bl:+.1f})")
+        print(f"    {'reference':20s}: {ref_ppl:>10.1f}  (Δ: {ref_ppl - ref_baseline_ppl:+.1f})")
+
+        stage_results.append({
+            "stage_idx": stage_idx, "domain": domain,
+            "train_loss": train_result["loss"],
+            "domain_ppls": domain_scores, "ref_ppl": ref_ppl,
+        })
+
+    # ---- Save per-method results ----
+    avg_ret = retention.average_retention()
+    result = {
+        "method": method,
+        "retention_matrix": retention.to_numpy().tolist(),
+        "avg_retention": avg_ret,
+        "stage_results": stage_results,
+        "ref_ppls": ref_ppls,
+        "baseline_ppls": baseline_ppls,
+        "ref_baseline_ppl": ref_baseline_ppl,
+    }
+
+    os.makedirs("/outputs", exist_ok=True)
+    with open(f"/outputs/result_{method}.json", "w") as f:
+        json.dump(result, f, indent=2)
+
+    if method == "sgn":
+        plasticity_map.save(f"/outputs/plasticity_map_{method}.json")
 
     output_volume.commit()
     model_volume.commit()
 
-    return {m: {"avg_retention": r.avg_retention, "ref_ppls": r.ref_ppls}
-            for m, r in experiment.methods.items()}
+    print(f"\n  {method} complete. Avg retention: {[f'{r:.1f}' for r in avg_ret]}")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator: launches all methods in parallel, collects results
+# ---------------------------------------------------------------------------
+
+@app.function(
+    image=image,
+    timeout=3600 * 5,
+    volumes={"/outputs": output_volume},
+)
+def collect_results(method_results: list[dict]) -> dict:
+    """Collect results from parallel method runs, save combined output."""
+    import json
+    import os
+
+    from sgn.results import ExperimentResults, MethodResult
+
+    if not method_results:
+        return {}
+
+    first = method_results[0]
+    domains = DOMAINS
+    baseline_ppls = first.get("baseline_ppls", {})
+    ref_baseline_ppl = first.get("ref_baseline_ppl", 0.0)
+
+    experiment = ExperimentResults(
+        domains=domains,
+        baseline_ppls=baseline_ppls,
+        ref_baseline_ppl=ref_baseline_ppl,
+    )
+
+    for r in method_results:
+        experiment.methods[r["method"]] = MethodResult(
+            method=r["method"],
+            retention_matrix=r["retention_matrix"],
+            avg_retention=r["avg_retention"],
+            stage_results=r["stage_results"],
+            ref_ppls=r["ref_ppls"],
+        )
+
+    experiment.save_all("/outputs")
+
+    with open("/outputs/summary.txt") as f:
+        print(f.read())
+
+    output_volume.commit()
+    return {m: {"avg_retention": r["avg_retention"], "ref_ppls": r["ref_ppls"]}
+            for m, r in zip([r["method"] for r in method_results], method_results)}
 
 
 @app.local_entrypoint()
@@ -313,13 +322,38 @@ def main(
     n_train: int = 1000,
     epochs: int = 1,
     methods: str = "vanilla,sgn,ewc,lora",
+    lr_base: float = 5e-7,
 ):
-    print(f"Launching experiment: methods={methods}, n_train={n_train}, epochs={epochs}")
-    result = run_experiment.remote(
-        n_train=n_train, epochs=epochs, methods_str=methods,
-    )
+    method_list = [m.strip() for m in methods.split(",")]
+    print(f"Launching {len(method_list)} methods IN PARALLEL: {method_list}")
+    print(f"Config: n_train={n_train}, epochs={epochs}, lr_base={lr_base}")
+
+    # Launch all methods in parallel using Modal's .map()
+    futures = []
+    for method in method_list:
+        futures.append(
+            run_method.spawn(
+                method=method,
+                n_train=n_train,
+                epochs=epochs,
+                lr_base=lr_base,
+            )
+        )
+
+    # Collect results as they finish
+    print(f"\nWaiting for {len(futures)} parallel GPU jobs...")
+    method_results = []
+    for future in futures:
+        result = future.get()
+        print(f"  ✓ {result['method']} complete")
+        method_results.append(result)
+
+    # Combine and save
+    print("\nCollecting and saving results...")
+    final = collect_results.remote(method_results)
+
     print("\nFinal results:")
-    for method, data in result.items():
+    for method, data in final.items():
         print(f"\n  {method}:")
         print(f"    avg_retention: {data['avg_retention']}")
         print(f"    ref_ppls:      {data['ref_ppls']}")

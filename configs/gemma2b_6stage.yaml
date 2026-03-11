@@ -14,7 +14,7 @@ plasticity:
   lr_plastic: 1.0
   lr_crystallized: 0.05
   lr_shared: 0.3
-  lr_base: 2.0e-6
+  lr_base: 5.0e-7
 
 training:
   method: "sgn"

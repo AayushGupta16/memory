@@ -271,11 +271,11 @@ class LoRATrainer:
         self.config = config
         self.device = device
 
+        target_modules = _detect_lora_targets(model)
         lora_config = LoraConfig(
             r=config.training.lora_rank,
             lora_alpha=config.training.lora_alpha,
-            target_modules=["q_proj", "v_proj", "k_proj", "o_proj",
-                            "gate_proj", "up_proj", "down_proj"],
+            target_modules=target_modules,
             lora_dropout=0.05,
             bias="none",
             task_type="CAUSAL_LM",
@@ -420,3 +420,30 @@ class KLPenaltyTrainer(SGNTrainer):
             "kl_loss": total_kl / max(n_steps, 1),
             "n_steps": n_steps,
         }
+
+
+def _detect_lora_targets(model) -> list[str]:
+    """Auto-detect linear module names suitable for LoRA.
+
+    Handles different architectures:
+      - Gemma/Llama: q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj
+      - GPT-2: c_attn, c_proj, c_fc
+    """
+    gemma_targets = {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}
+    gpt2_targets = {"c_attn", "c_proj", "c_fc"}
+
+    module_names = {name.split(".")[-1] for name, _ in model.named_modules()}
+
+    if gemma_targets & module_names:
+        return sorted(gemma_targets & module_names)
+    if gpt2_targets & module_names:
+        return sorted(gpt2_targets & module_names)
+
+    # Fallback: find all Linear layers that aren't the final LM head
+    targets = []
+    for name, module in model.named_modules():
+        if isinstance(module, torch.nn.Linear) and "lm_head" not in name:
+            leaf = name.split(".")[-1]
+            if leaf not in targets:
+                targets.append(leaf)
+    return targets if targets else ["q_proj", "v_proj"]
