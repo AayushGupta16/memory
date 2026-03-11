@@ -18,4 +18,4 @@ def test_default_config():
     config = ExperimentConfig()
     assert config.model.name == "google/gemma-2-2b"
     assert config.plasticity.lr_plastic == 1.0
-    assert config.plasticity.lr_crystallized == 0.05
+    assert config.plasticity.lr_crystallized == 0.2

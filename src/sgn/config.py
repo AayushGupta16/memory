@@ -30,9 +30,9 @@ class PlasticityConfig:
     plastic_percentile: float = 90.0
     crystallized_percentile: float = 10.0
     lr_plastic: float = 1.0
-    lr_crystallized: float = 0.05
-    lr_shared: float = 0.3
-    lr_base: float = 2e-7
+    lr_crystallized: float = 0.2
+    lr_shared: float = 0.5
+    lr_base: float = 1e-7
 
 
 @dataclass
@@ -58,13 +58,14 @@ class TrainingConfig:
     save_every_stage: bool = True
     output_dir: str = "outputs"
 
-    # LoRA-specific
+    # LoRA-specific (7K sweep: rank 4, lr 5e-8 was best)
     lora_rank: int = 4
     lora_alpha: int = 8
-    lora_lr: float = 5e-7
+    lora_lr: float = 5e-8
 
     # EWC-specific (raw sum, no per-element normalization)
-    ewc_lambda: float = 1e5
+    # Lambda TBD from sweep — calibration showed target ~5e8
+    ewc_lambda: float = 5e8
     ewc_lr: float = 1e-7
 
     # KL-specific
