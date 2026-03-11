@@ -157,7 +157,7 @@ def sweep_ewc(
 
     device = "cuda"
     lr = 2e-7
-    lambda_values = [10.0, 100.0, 1000.0, 10000.0]
+    lambda_values = [1e6, 1e7, 1e8, 1e9, 1e10]
 
     model = AutoModelForCausalLM.from_pretrained(
         "google/gemma-2-2b", torch_dtype=torch.bfloat16, device_map=device,

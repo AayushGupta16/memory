@@ -128,12 +128,22 @@ def plot_domain_heatmaps(
     domain_names: list[str],
     save_path: str | Path | None = None,
 ) -> plt.Figure:
-    """Figure 2: Side-by-side retention heatmaps per method."""
+    """Figure 3: Side-by-side retention heatmaps per method — SHARED color scale."""
     methods = list(matrices.keys())
     n = len(methods)
     fig, axes = plt.subplots(1, n, figsize=(6 * n, 7), sharey=True)
     if n == 1:
         axes = [axes]
+
+    # Compute global min/max across all methods for shared scale
+    all_vals = []
+    for matrix in matrices.values():
+        for i in range(matrix.shape[0]):
+            for j in range(min(i + 1, matrix.shape[1])):
+                if matrix[i, j] > 0:
+                    all_vals.append(matrix[i, j])
+    vmin_global = 0
+    vmax_global = max(all_vals) if all_vals else 1
 
     for ax, method in zip(axes, methods):
         matrix = matrices[method]
@@ -148,7 +158,7 @@ def plot_domain_heatmaps(
             xticklabels=domain_names, yticklabels=[f"After S{i+1}" for i in range(len(domain_names))],
             annot=True, fmt=".0f", cmap="RdYlGn_r",
             cbar_kws={"label": "Perplexity"},
-            vmin=0,
+            vmin=vmin_global, vmax=vmax_global,
         )
         ax.set_title(METHOD_LABELS.get(method, method), fontsize=13, fontweight="bold",
                       color=METHOD_COLORS.get(method, "black"))
