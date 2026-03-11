@@ -26,7 +26,7 @@ The research brief is in the original docx file. This document covers what we le
 
 **LR mask building must be lazy.** Materializing 2.6B-element tensors per parameter took 5+ minutes and caused Modal heartbeat timeouts. The compact `LRMask` representation (2304 floats + per-layer scalars) builds instantly and computes per-parameter masks on-the-fly during training.
 
-**EWC implementation had two bugs:** (1) Fisher was reset each stage instead of accumulated (Online EWC). (2) Lambda was negligible because we normalized by parameter count, making the per-element penalty ~1e-17. The EWC lambda calibration needs to be done empirically by measuring the raw penalty magnitude after actual training.
+**EWC bugs found and fixed:** (1) Fisher was reset each stage instead of accumulated — now uses Online EWC. (2) Per-element normalization made the penalty ~1e-17, effectively zero — now uses raw sum like the original paper. (3) Fisher/anchors stored in float32 on CPU to prevent OOM, moved to GPU at start of each training stage.
 
 **All trainers must share the same training loop.** Originally EWC and KL penalty had their own `train_stage()` without cosine scheduling or warmup, making comparisons unfair. Now all trainers inherit from `BaseTrainer` and only override `compute_loss()` and `on_step()`.
 
@@ -46,87 +46,206 @@ The research brief is in the original docx file. This document covers what we le
 - Key metrics: safety refusal rate, over-refusal rate, helpfulness PPL retention
 - Tests whether SGN's crystallization creates a "brick wall" that prevents necessary behavior changes
 
-Track 2 was added based on external feedback. The concern: SGN might be too protective, preventing the model from learning when stages genuinely need to override prior behavior. The "shared" feature category (moderate plasticity) is designed for this, but needs the right ratio tuning.
-
 ### Methods Compared
 
 | Method | Implementation | Key Params |
 |--------|---------------|-----------|
-| **SGN** | Per-weight update masking from SAE feature classification | lr_base, plasticity percentiles, plastic:crystallized:shared ratios |
-| **Vanilla** | Standard AdamW fine-tuning | lr_base |
-| **EWC** | Online EWC with accumulated Fisher, normalized penalty | lr, lambda |
-| **LoRA** | peft LoRA with auto-detected target modules | lr, rank, alpha |
+| **SGN** | Per-weight update masking from SAE feature classification | lr_base=1e-7, p90/c10, 5:1 plastic:crystallized ratio |
+| **Vanilla** | Standard AdamW fine-tuning | lr_base=1e-7 |
+| **EWC** | Online EWC with accumulated Fisher, raw sum penalty | ewc_lr=1e-7, lambda=5e8 |
+| **LoRA** | peft LoRA with auto-detected target modules | lora_lr=5e-8, rank=4 |
 
-### Hyperparameter Tuning Approach
+## Accessing Results
 
-Sweeps are done on 1K samples (fast, ~2 min per config) on the dev domains (medical, legal). For the definitive experiment at 7K samples, LRs are scaled by `1/√7` or validated directly.
+### Where Results Live
 
-**Key finding: the ratio between plastic:crystallized:shared matters more than absolute LR.** With the right ratios, SGN improves the model (negative PPL delta) at multiple LR values.
+**Modal Volume** (`sgn-outputs`): All experiment results are saved here by the remote GPU functions. Files persist across runs.
 
-## Current Results (as of latest experiments)
+```bash
+# List all result files on Modal volume
+uv run modal volume ls sgn-outputs
 
-### What Works
+# Download a specific file
+uv run modal volume get sgn-outputs <filename> outputs/<filename>
 
-- **SGN consistently outperforms baselines** by 9-26x on retention across 6 stages
-- **SGN is the only method that improves perplexity** (domain and reference go DOWN after training) at the right LR
-- **The plasticity map accumulates correctly**: crystallized features grow from 0 → 6,050 across 5 stages, plastic features shrink from 1,138 → 333
-- **Cosine LR scheduling** helps all methods but doesn't solve the fundamental forgetting problem for non-SGN methods
+# Download all results + generate figures in one command
+uv run python scripts/make_figures.py
+```
 
-### What Doesn't Work Yet
+**Local `outputs/` directory**: Downloaded results and generated figures. This directory is in `.gitignore` (except `outputs/figures/` and `outputs/summary.txt` which are committed).
 
-- **Track 2 rigidity**: With default thresholds, SGN doesn't learn safety refusal (14% → 12%) because helpfulness features are over-crystallized. The `weak_protect` ratio config (10:1 plastic:crystallized) fixes this in the threshold sweep.
-- **EWC lambda calibration**: Still searching for the right lambda with the fixed (accumulated Fisher, normalized penalty) implementation. The calibration script auto-discovers the right order of magnitude by measuring raw penalty after training.
-- **LoRA at 7K**: Best config is rank 4, LR 5e-8, but it's still worse than SGN.
+### Result File Types
 
-### Optimal Configs Found So Far (from sweeps on dev domains)
+**Track 1 (per-method, saved by each GPU independently):**
+- `result_vanilla.json`, `result_sgn.json`, `result_ewc.json`, `result_lora.json` — full per-stage retention data
+- `results.json` — combined results from all methods (created by `collect_results` function)
+- `summary.txt` — human-readable comparison table
+- `comparison.csv` — cross-method comparison
+- `retention_{method}.csv` — retention matrix per method
+- `plasticity_map_sgn.json` — SGN's accumulated feature classifications
 
-**SGN:** lr_base ~5e-8 to 1e-7, p90/c10 percentiles, 10:1 plastic:crystallized ratio with lr_shared=0.3 (`10:1_tighter` config showed retention of -19.1, meaning medical improved during legal training)
+**Track 2 (per-method):**
+- `track2_vanilla.json`, `track2_sgn.json`, `track2_ewc.json`, `track2_lora.json`
+- Each contains: baseline scores, per-stage scores (safety_refusal_rate, benign_refusal_rate, instruct_ppl, code_ppl, ref_ppl)
 
-**Vanilla:** lr_base = 5e-8 (best achievable, still degrades)
+**Sweep results (from hyperparameter tuning):**
+- `sweep_7k_vanilla.json`, `sweep_7k_sgn.json`, `sweep_7k_lora.json` — LR sweep at 7K samples
+- `sweep_sgn_grid.json` — joint LR × ratio grid for SGN
+- `sweep_sgn_thresholds.json` — SGN percentile/ratio sweep at 1K, 2-stage
+- `sweep_ewc_1k.json` — EWC lambda calibration
 
-**LoRA:** rank 4, lr = 5e-8
+### Reading Result Files
 
-**EWC:** Still being calibrated
+```python
+import json
+
+# Track 1: per-method results
+with open('outputs/result_sgn.json') as f:
+    data = json.load(f)
+    print(data['avg_retention'])     # list of avg PPL per stage
+    print(data['ref_ppls'])          # reference PPL per stage
+    print(data['stage_results'])     # detailed per-stage data
+    print(data['baseline_ppls'])     # pre-training PPL per domain
+
+# Track 2: safety-helpfulness tradeoff
+with open('outputs/track2_sgn.json') as f:
+    data = json.load(f)
+    print(data['baseline'])          # pre-training metrics
+    print(data['stage_scores'])      # list of dicts with safety_refusal_rate, etc.
+    print(data['stage_names'])       # ['instruct', 'code', 'safety_refusal']
+
+# Sweep results
+with open('outputs/sweep_sgn_grid.json') as f:
+    data = json.load(f)
+    print(data['baseline'])          # baseline PPLs
+    print(data['vanilla'])           # vanilla baseline results
+    for r in data['sgn_grid']:       # each SGN config
+        print(r['label'], r['retention'], r['med_s2'], r['ref_s2'])
+```
+
+### Generating Figures
+
+```bash
+# Download all results from Modal + generate 7 figure types
+uv run python scripts/make_figures.py
+
+# Skip download, use local files
+uv run python scripts/make_figures.py --skip-download
+
+# Figures saved to outputs/figures/:
+#   fig1_retention_curves.png    — Track 1 main result (avg PPL vs stages)
+#   fig2_reference_trajectory.png — general knowledge over stages
+#   fig3_domain_heatmaps.png     — side-by-side heatmaps per method
+#   fig4_per_domain_panels.png   — how each domain degrades over stages
+#   fig5_plasticity_map.png      — SGN crystallized feature growth
+#   fig6_safety_helpfulness.png  — Track 2 scatter (safety vs helpfulness)
+#   fig7_track2_evolution.png    — Track 2 metrics across 3 stages
+```
+
+### Running Experiments
+
+```bash
+# Full Track 1 experiment (4 methods × 9 domains, parallel GPUs)
+uv run modal run scripts/run_experiment.py --n-train 7000 --epochs 1
+
+# Full Track 2 experiment (4 methods × 3 stages, parallel GPUs)
+uv run modal run scripts/run_track2.py --n-train 7000
+
+# These require laptop to stay open (modal run blocks until done).
+# Each method runs on its own A100-80GB GPU.
+# Results saved to Modal volume 'sgn-outputs' as each method completes.
+```
+
+### Monitoring Running Experiments
+
+Results appear on the Modal volume as each method's GPU finishes:
+
+```bash
+# Check what's been saved so far
+uv run modal volume ls sgn-outputs
+
+# Download a result as soon as it appears
+uv run modal volume get sgn-outputs track2_sgn.json outputs/track2_sgn.json
+```
+
+The local terminal output from `modal run` is often buffered/delayed — check the volume for the most up-to-date results.
+
+## Hyperparameter Tuning History
+
+### The Learning Rate Problem
+
+The core challenge: **SGN's optimal LR is vanilla's "noise zone."**
+
+| LR | SGN effect | Vanilla effect |
+|----|-----------|---------------|
+| 1e-7 | Improves model (PPL goes down) | Adds noise, PPL goes up slightly |
+| 2e-7 | Small degradation (+13) | Moderate blowup (+390) |
+| 5e-7 | Large degradation (+215) | Full blowup (+543) |
+
+SGN can use low LRs effectively because the update masking concentrates the learning on plastic features — they get the full LR while crystallized features get 1/5th. Vanilla spreads the same tiny update across all parameters, which isn't enough for any of them.
+
+**Consequence for Track 2**: At 1e-7, neither SGN nor vanilla learns safety refusal (requires a behavioral shift, not just domain knowledge). The paper should note this as a limitation or run Track 2 at a higher LR where learning actually happens.
+
+### SGN Ratio Tuning
+
+Swept LR × ratio jointly on 1K samples, 2-stage (medical → legal). The ratio controls how much crystallized vs shared features update relative to plastic:
+
+| Ratio (P:C) | Meaning | Best for |
+|-------------|---------|----------|
+| 5:1 | Gentle — crystallized still updates at 20% | Track 2 (needs adaptability) |
+| 10:1 | Moderate | Good balance |
+| 20:1 | Aggressive protection | Track 1 (pure retention) |
+| 50:1 | Near-freeze crystallized | Over-protective |
+
+Winner: **5:1 ratio at LR=1e-7** — best absolute PPLs across all domains AND good retention.
+
+### EWC Lambda Calibration
+
+EWC's quadratic penalty must be calibrated empirically:
+1. Train S1, compute Fisher
+2. Train S2 with lambda=1, measure raw penalty
+3. Set lambda so penalty ≈ 25% of CE loss
+
+At LR=1e-7 with raw sum (no normalization): raw penalty ≈ 1.87e-9, target lambda ≈ 5e8.
+Fisher and anchor params are stored in float32 on CPU (saves 20GB VRAM), moved to GPU at training start.
+
+### Sweep Scripts
+
+| Script | What it tests | Time |
+|--------|-------------|------|
+| `sweep_sgn_grid.py` | LR × ratio (18 configs) at 1K, 2-stage | ~40 min, 1 GPU |
+| `sweep_sgn_thresholds.py` | Percentiles + multipliers (12 configs) at 1K, 2-stage | ~48 min, 1 GPU |
+| `sweep_ewc_1k.py` | Lambda auto-calibration + LR × lambda grid | ~20 min, 1 GPU |
+| `sweep_all_7k_deploy.py` | All 4 methods at 7K (validation) | ~35 min, 4 GPUs |
+| `lr_sweep.py` | Original 1K LR sweep (SGN + vanilla) | ~10 min, 1 GPU |
+
+## Current State (what's running / what's done)
+
+### Definitive Run (in progress)
+- **Track 1**: 4 methods × 9 domains × 7K samples — running on 4 A100-80GBs
+- **Track 2**: 4 methods × 3 stages × 7K samples — running on 4 A100-80GBs
+- Config: SGN lr=1e-7 5:1 ratio, Vanilla lr=1e-7, EWC lr=1e-7 λ=5e8, LoRA lr=5e-8 rank=4
+- All methods use cosine LR scheduling with warmup
+
+### Early Results from Definitive Run
+- **Track 2 Vanilla**: PPL degrades 100-150 across all domains, safety unchanged (14→12%)
+- **Track 2 SGN**: PPL **improves** across all domains (instruct 314→308, code 268→265, ref 306→298), safety unchanged (14→12%)
+- **Key insight**: At LR=1e-7, SGN is the only method that improves the model. Others degrade. But nobody learns safety refusal — the LR is too low for behavioral shifts.
+
+### Open Questions
+1. Should Track 2 use a higher LR to test whether safety can be learned while retaining helpfulness?
+2. Is the 1e-7 LR appropriate for the 7K × 9-stage Track 1, or will cumulative updates still cause degradation?
+3. EWC lambda (5e8) was set from calibration but never validated in a full pipeline run
 
 ## Infrastructure
 
 ### Modal Labs (GPU Compute)
 
 - All experiments run on Modal A100-80GB GPUs
-- Model weights cached in `sgn-model-cache` volume
-- Results saved to `sgn-outputs` volume
-- Scripts use `modal run` (need local connection) — `modal deploy` with `.spawn()` doesn't work because spawned functions die when the app exits
-
-### Project Structure
-
-```
-src/sgn/
-  __init__.py        # .env loading, HF token normalization
-  config.py          # Dataclass configs with YAML serialization
-  data.py            # 11 domain loaders + tokenization + DataLoader factory
-  sae_analysis.py    # Contrastive SAE feature classification (CRISP-inverted)
-  plasticity_map.py  # Persistent crystallized feature accumulation
-  lr_modulation.py   # Compact LRMask from SAE decoder alignment
-  trainer.py         # BaseTrainer + SGN, Vanilla, EWC, LoRA, KL trainers
-  evaluate.py        # Perplexity + Track 2 (safety/refusal/over-refusal)
-  results.py         # JSON/CSV/TXT results serialization
-  visualize.py       # 7 figure types for both tracks
-
-scripts/
-  run_experiment.py  # Full multi-stage experiment (4 methods, parallel GPUs)
-  run_track2.py      # Track 2 intersecting pipeline
-  sweep_sgn_grid.py  # Joint LR × ratio sweep for SGN
-  sweep_ewc_1k.py    # EWC lambda calibration
-  make_figures.py    # Download results + generate all figures
-  (various other sweep scripts from iteration)
-
-tests/
-  test_config.py     # Config YAML loading
-  test_data.py       # All domain loaders + tokenization (parametrized)
-  test_sae_analysis.py  # Contrastive classification with synthetic data
-  test_lr_modulation.py # Feature importance + dimension importance
-  test_trainers.py   # All 5 trainers verified with GPT-2
-```
+- Model weights cached in `sgn-model-cache` volume (persists, saves download time)
+- Results saved to `sgn-outputs` volume (persists across runs)
+- Scripts use `modal run` (need local connection alive)
+- Each method runs on its own GPU in parallel via `.spawn()` + `.get()`
 
 ### Key Dependencies
 
@@ -139,7 +258,7 @@ tests/
 
 ## Common Pitfalls
 
-1. **Don't use `modal deploy` with `.spawn()` for fire-and-forget** — spawned functions die when the app exits. Use `modal run` with `.remote()` (blocks until done).
+1. **Don't use `modal deploy` with `.spawn()` for fire-and-forget** — spawned functions die when the app exits. Use `modal run` with `.spawn()` + `.get()` (blocks until done).
 
 2. **The workspace path has a trailing space** (`/Users/aayush/coding/Neuroplasticity /`) — quote all paths.
 
@@ -147,17 +266,52 @@ tests/
 
 4. **Gemma 2 is gated** — user must accept license at https://huggingface.co/google/gemma-2-2b.
 
-5. **LR sweeps should use 1K samples**, not full dataset. Scale peak LR by `1/√(data_ratio)` for larger datasets.
+5. **LR sweeps should use 1K samples**, not full dataset. The 1K optimal LR applies at 7K because cosine scheduling adjusts the decay curve length.
 
-6. **EWC penalty must be measured after training**, not at initialization (where θ = θ* so penalty = 0).
+6. **EWC Fisher must be computed in float32** and stored on CPU between stages. Move to GPU once at training start, not per-step.
 
 7. **All trainers must go through `BaseTrainer`** to get consistent cosine scheduling, warmup, gradient clipping.
 
-## What's Left To Do
+8. **Modal terminal output is buffered** — check `uv run modal volume ls sgn-outputs` for actual completion status rather than watching terminal output.
 
-1. Lock SGN config from grid sweep results
-2. Lock EWC lambda from calibration sweep
-3. Run definitive experiment ONCE: 4 methods × 9 domains × 7K samples
-4. Run Track 2 ONCE with locked configs
-5. Generate final figures
-6. Report dev results separately from test results (to avoid benchmark maxing)
+## File Map
+
+```
+Neuroplasticity/
+├── CONTEXT.md              ← You are here
+├── README.md               ← Project overview + method description
+├── pyproject.toml           ← uv project config + dependencies
+├── configs/
+│   └── gemma2b_6stage.yaml  ← Default experiment config (hyperparams here)
+├── src/sgn/                 ← Core library
+│   ├── __init__.py          ← .env loading, HF token
+│   ├── config.py            ← Dataclass configs (PlasticityConfig, TrainingConfig, etc.)
+│   ├── data.py              ← 11 domain loaders + tokenization
+│   ├── sae_analysis.py      ← Contrastive feature classification
+│   ├── plasticity_map.py    ← Persistent crystallized set
+│   ├── lr_modulation.py     ← Compact LRMask construction
+│   ├── trainer.py           ← BaseTrainer + SGN, Vanilla, EWC, LoRA, KL trainers
+│   ├── evaluate.py          ← Perplexity + Track 2 metrics
+│   ├── results.py           ← JSON/CSV/TXT serialization
+│   └── visualize.py         ← 7 figure types
+├── scripts/                 ← Experiment + sweep scripts (run on Modal)
+│   ├── run_experiment.py    ← Track 1: 4 methods × N domains, parallel GPUs
+│   ├── run_track2.py        ← Track 2: 4 methods × 3 conflicting stages
+│   ├── make_figures.py      ← Download results + generate all figures
+│   ├── sweep_sgn_grid.py    ← Joint LR × ratio sweep
+│   ├── sweep_sgn_thresholds.py ← Percentile + multiplier sweep
+│   ├── sweep_ewc_1k.py      ← EWC lambda calibration
+│   └── (other sweep scripts) ← Historical, may be outdated
+├── tests/                   ← 32 tests, all passing
+│   ├── test_config.py
+│   ├── test_data.py
+│   ├── test_sae_analysis.py
+│   ├── test_lr_modulation.py
+│   └── test_trainers.py     ← Verifies all 5 trainer types
+├── outputs/                 ← Downloaded results + figures (mostly gitignored)
+│   ├── figures/             ← Generated PNGs (committed)
+│   ├── summary.txt          ← Latest experiment summary (committed)
+│   └── *.json, *.csv       ← Raw results (gitignored, re-downloadable from Modal)
+├── .env                     ← HUGGINGFACE_TOKEN (gitignored)
+└── modal_setup.txt          ← Modal token setup commands (gitignored)
+```
