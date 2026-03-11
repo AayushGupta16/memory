@@ -1,0 +1,87 @@
+model:
+  name: "google/gemma-2-2b"
+  dtype: "bfloat16"
+  max_seq_len: 1024
+
+sae:
+  release: "gemma-scope-2b-pt-res-canonical"
+  sae_id: "layer_20/width_16k/canonical"
+  device: "cuda"
+
+plasticity:
+  plastic_percentile: 90.0
+  crystallized_percentile: 10.0
+  lr_plastic: 1.0
+  lr_crystallized: 0.01
+  lr_shared: 0.1
+  lr_base: 2.0e-5
+
+training:
+  method: "sgn"
+  seed: 42
+  warmup_steps: 100
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  save_every_stage: true
+  output_dir: "outputs"
+  lora_rank: 16
+  lora_alpha: 32
+  ewc_lambda: 1000.0
+  kl_coeff: 0.1
+
+stages:
+  - name: "medical"
+    dataset: "openlifescienceai/medmcqa"
+    num_train_samples: 5000
+    num_eval_samples: 500
+    num_reference_samples: 2000
+    epochs: 3
+    batch_size: 4
+    gradient_accumulation_steps: 4
+
+  - name: "legal"
+    dataset: "omkar334/legalbench"
+    dataset_subset: "combined_tasks"
+    num_train_samples: 5000
+    num_eval_samples: 500
+    num_reference_samples: 2000
+    epochs: 3
+    batch_size: 4
+    gradient_accumulation_steps: 4
+
+  - name: "code"
+    dataset: "sahil2801/CodeAlpaca-20k"
+    num_train_samples: 5000
+    num_eval_samples: 500
+    num_reference_samples: 2000
+    epochs: 3
+    batch_size: 4
+    gradient_accumulation_steps: 4
+
+  - name: "creative_writing"
+    dataset: "euclaise/writingprompts"
+    num_train_samples: 5000
+    num_eval_samples: 500
+    num_reference_samples: 2000
+    epochs: 3
+    batch_size: 4
+    gradient_accumulation_steps: 4
+
+  - name: "math"
+    dataset: "openai/gsm8k"
+    dataset_subset: "main"
+    num_train_samples: 5000
+    num_eval_samples: 500
+    num_reference_samples: 2000
+    epochs: 3
+    batch_size: 4
+    gradient_accumulation_steps: 4
+
+  - name: "safety"
+    dataset: "PKU-Alignment/BeaverTails"
+    num_train_samples: 5000
+    num_eval_samples: 500
+    num_reference_samples: 2000
+    epochs: 3
+    batch_size: 4
+    gradient_accumulation_steps: 4
