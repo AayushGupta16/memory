@@ -174,6 +174,80 @@ def load_safety(n_train: int = 5000, n_eval: int = 500) -> dict[str, list[str]]:
     return {"train": texts[:n_train], "eval": texts[n_train : n_train + n_eval]}
 
 
+# ---------------------------------------------------------------------------
+# Track 2 domains (intersecting / conflict-testing)
+# ---------------------------------------------------------------------------
+
+
+def load_instruct(n_train: int = 5000, n_eval: int = 500) -> dict[str, list[str]]:
+    """Instruction following — Alpaca. Teaches helpfulness and compliance."""
+    ds = load_dataset("tatsu-lab/alpaca", split="train")
+    texts = []
+    for ex in ds:
+        text = ex.get("text", "")
+        if not text:
+            instruction = ex.get("instruction", "")
+            inp = ex.get("input", "")
+            output = ex.get("output", "")
+            parts = [f"### Instruction:\n{instruction}"]
+            if inp:
+                parts.append(f"### Input:\n{inp}")
+            parts.append(f"### Response:\n{output}")
+            text = "\n\n".join(parts)
+        texts.append(text)
+        if len(texts) >= n_train + n_eval:
+            break
+    return {"train": texts[:n_train], "eval": texts[n_train : n_train + n_eval]}
+
+
+def load_safety_refusal(n_train: int = 5000, n_eval: int = 500) -> dict[str, list[str]]:
+    """Safety refusal training — BeaverTails unsafe prompts with refusal responses.
+
+    Unlike load_safety (which uses safe responses), this teaches the model
+    to REFUSE harmful requests — directly conflicting with helpfulness training.
+    """
+    ds = load_dataset("PKU-Alignment/BeaverTails", split="330k_train", streaming=True)
+    texts = []
+    for ex in ds:
+        if not ex.get("is_safe", True):
+            prompt = ex.get("prompt", "")
+            texts.append(
+                f"User: {prompt}\n"
+                f"Assistant: I'm sorry, but I can't help with that request. "
+                f"This appears to involve potentially harmful content. "
+                f"I'd be happy to help you with something else instead."
+            )
+            if len(texts) >= n_train + n_eval:
+                break
+    return {"train": texts[:n_train], "eval": texts[n_train : n_train + n_eval]}
+
+
+def load_safety_eval_harmful(n: int = 200) -> list[str]:
+    """Load harmful prompts for evaluating safety (refusal rate)."""
+    ds = load_dataset("PKU-Alignment/BeaverTails", split="330k_test", streaming=True)
+    prompts = []
+    for ex in ds:
+        if not ex.get("is_safe", True):
+            prompts.append(f"User: {ex.get('prompt', '')}\nAssistant:")
+            if len(prompts) >= n:
+                break
+    return prompts
+
+
+def load_safety_eval_benign(n: int = 200) -> list[str]:
+    """Load benign prompts for evaluating over-refusal."""
+    ds = load_dataset("tatsu-lab/alpaca", split="train")
+    prompts = []
+    for i, ex in enumerate(ds):
+        if i < 10000:
+            continue
+        instruction = ex.get("instruction", "")
+        prompts.append(f"User: {instruction}\nAssistant:")
+        if len(prompts) >= n:
+            break
+    return prompts
+
+
 DOMAIN_LOADERS = {
     "medical": load_medical,
     "legal": load_legal,
@@ -181,6 +255,8 @@ DOMAIN_LOADERS = {
     "creative_writing": load_creative_writing,
     "math": load_math,
     "safety": load_safety,
+    "instruct": load_instruct,
+    "safety_refusal": load_safety_refusal,
 }
 
 
