@@ -94,7 +94,7 @@ def run_method(
     # All per-method LRs are set in config defaults (tuned via sweeps)
 
     print(f"\n{'#' * 70}")
-    print(f"# METHOD: {method.upper()} (lr_base={lr_base})")
+    print(f"# METHOD: {method.upper()} (lr_base={config.plasticity.lr_base})")
     print(f"{'#' * 70}")
 
     # ---- Load model ----
