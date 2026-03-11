@@ -1,8 +1,14 @@
 """Fine-tuning with per-weight learning rate masks.
 
 Implements the core training loop for SGN and all baselines.
-SGN applies a static per-parameter LR mask by scaling gradients
-before the optimizer step — effectively a per-weight learning rate.
+
+SGN masks the weight UPDATE, not the gradient. This is critical because
+Adam normalizes gradients by running moments — simply scaling gradients
+doesn't proportionally scale the update. Instead, we:
+  1. Save pre-step weights
+  2. Let optimizer step normally
+  3. Blend: param = old + mask * (new - old)
+This guarantees crystallized weights move at most mask * vanilla_step.
 """
 
 from __future__ import annotations
@@ -23,7 +29,7 @@ if TYPE_CHECKING:
 
 
 class SGNTrainer:
-    """Trainer that applies per-parameter LR masks during fine-tuning."""
+    """Trainer that masks per-parameter weight updates during fine-tuning."""
 
     def __init__(
         self,
@@ -40,6 +46,11 @@ class SGNTrainer:
         self.device = device
         self.optimizer = self._build_optimizer()
 
+        # Cache mask tensors on the right device/dtype for speed
+        self._masks_cache: dict[str, torch.Tensor] = {}
+        for name, mask in self.lr_masks.items():
+            self._masks_cache[name] = mask
+
     def _build_optimizer(self) -> torch.optim.Optimizer:
         params = [p for p in self.model.parameters() if p.requires_grad]
         return torch.optim.AdamW(
@@ -53,7 +64,7 @@ class SGNTrainer:
         train_dataloader: DataLoader,
         stage_config: StageConfig,
     ) -> dict[str, float]:
-        """Train one post-training stage with LR masking."""
+        """Train one post-training stage with update masking."""
         self.model.train()
         total_loss = 0.0
         n_steps = 0
@@ -78,12 +89,11 @@ class SGNTrainer:
                 loss.backward()
 
                 if (step + 1) % accum_steps == 0:
-                    self._apply_lr_masks()
                     torch.nn.utils.clip_grad_norm_(
                         self.model.parameters(),
                         self.config.training.max_grad_norm,
                     )
-                    self.optimizer.step()
+                    self._masked_step()
                     self.optimizer.zero_grad()
                     n_steps += 1
 
@@ -92,26 +102,48 @@ class SGNTrainer:
 
             # Handle leftover gradients
             if (step + 1) % accum_steps != 0:
-                self._apply_lr_masks()
                 torch.nn.utils.clip_grad_norm_(
                     self.model.parameters(),
                     self.config.training.max_grad_norm,
                 )
-                self.optimizer.step()
+                self._masked_step()
                 self.optimizer.zero_grad()
                 n_steps += 1
 
         avg_loss = total_loss / max(n_steps * accum_steps, 1)
         return {"loss": avg_loss, "n_steps": n_steps}
 
-    def _apply_lr_masks(self) -> None:
-        """Scale gradients by LR masks before optimizer step."""
-        if not self.lr_masks:
+    def _masked_step(self) -> None:
+        """Optimizer step with per-weight update masking.
+
+        1. Snapshot current weights
+        2. Let Adam step normally
+        3. Blend: param = old + mask * (new - old)
+
+        Crystallized weights (mask≈0.05) barely move.
+        Plastic weights (mask=1.0) move fully.
+        """
+        if not self._masks_cache:
+            self.optimizer.step()
             return
+
+        # Snapshot weights that have masks
+        snapshots = {}
         for name, param in self.model.named_parameters():
-            if param.grad is not None and name in self.lr_masks:
-                mask = self.lr_masks[name].to(param.grad.device, dtype=param.grad.dtype)
-                param.grad.mul_(mask)
+            if name in self._masks_cache and param.requires_grad:
+                snapshots[name] = param.data.clone()
+
+        # Normal optimizer step
+        self.optimizer.step()
+
+        # Blend update based on mask
+        with torch.no_grad():
+            for name, param in self.model.named_parameters():
+                if name in snapshots:
+                    old = snapshots[name]
+                    mask = self._masks_cache[name].to(param.device, dtype=param.dtype)
+                    delta = param.data - old
+                    param.data = old + mask * delta
 
 
 class VanillaTrainer(SGNTrainer):
