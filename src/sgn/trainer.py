@@ -238,10 +238,10 @@ class EWCTrainer(BaseTrainer):
         for name, param in self.model.named_parameters():
             if name in new_fisher:
                 if name in self.fisher:
-                    self.fisher[name] = self.fisher[name] + new_fisher[name]
+                    self.fisher[name] = (self.fisher[name].to(param.device) + new_fisher[name]).cpu()
                 else:
-                    self.fisher[name] = new_fisher[name]
-                self.prev_params[name] = param.data.float().clone()
+                    self.fisher[name] = new_fisher[name].cpu()
+                self.prev_params[name] = param.data.float().cpu()
 
         self._n_stages_accumulated += 1
         fisher_sum = sum(v.sum().item() for v in self.fisher.values())
@@ -259,9 +259,9 @@ class EWCTrainer(BaseTrainer):
             return ewc_loss
         for name, param in self.model.named_parameters():
             if name in self.fisher:
-                ewc_loss += (
-                    self.fisher[name].float() * (param.float() - self.prev_params[name].float()).pow(2)
-                ).sum()
+                f = self.fisher[name].to(self.device)
+                p_star = self.prev_params[name].to(self.device)
+                ewc_loss += (f * (param.float() - p_star).pow(2)).sum()
         return ewc_loss * self.config.training.ewc_lambda
 
 
