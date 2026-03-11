@@ -90,10 +90,10 @@ def sweep():
     if raw_ewc > 1e-30:
         target_ratio = ce_loss * 0.25 / raw_ewc
     else:
-        print("  WARNING: EWC penalty still zero, using fallback lambdas")
-        target_ratio = 1e8
+        print("  WARNING: EWC penalty still zero after training, using fallback")
+        target_ratio = 1e5
 
-    lambdas = [target_ratio * 0.01, target_ratio * 0.1, target_ratio * 0.5, target_ratio, target_ratio * 5]
+    lambdas = [target_ratio * 0.01, target_ratio * 0.1, target_ratio, target_ratio * 10, target_ratio * 100]
     lrs = [5e-8, 1e-7, 2e-7]
 
     print(f"\n  Target lambda: {target_ratio:.2e}")
@@ -118,6 +118,7 @@ def sweep():
     results = []
     for lr in lrs:
         for lam in lambdas:
+            torch.cuda.empty_cache()
             print(f"\n--- EWC lr={lr:.0e} lambda={lam:.1e} ---")
             model.load_state_dict(base_state); model.gradient_checkpointing_enable()
             cfg = ExperimentConfig(); cfg.training.ewc_lr = lr; cfg.training.ewc_lambda = lam

@@ -213,7 +213,7 @@ class EWCTrainer(BaseTrainer):
         self.model.eval()
         for name, param in self.model.named_parameters():
             if param.requires_grad:
-                new_fisher[name] = torch.zeros_like(param)
+                new_fisher[name] = torch.zeros(param.shape, device=param.device, dtype=torch.float32)
 
         count = 0
         for batch in tqdm(dataloader, desc="Computing Fisher", total=n_samples):
@@ -229,7 +229,7 @@ class EWCTrainer(BaseTrainer):
             outputs.loss.backward()
             for name, param in self.model.named_parameters():
                 if param.requires_grad and param.grad is not None:
-                    new_fisher[name] += param.grad.data.pow(2)
+                    new_fisher[name] += param.grad.data.float().pow(2)
             count += 1
 
         for name in new_fisher:
@@ -241,25 +241,27 @@ class EWCTrainer(BaseTrainer):
                     self.fisher[name] = self.fisher[name] + new_fisher[name]
                 else:
                     self.fisher[name] = new_fisher[name]
-                self.prev_params[name] = param.data.clone()
+                self.prev_params[name] = param.data.float().clone()
 
         self._n_stages_accumulated += 1
         fisher_sum = sum(v.sum().item() for v in self.fisher.values())
         print(f"  Fisher accumulated ({self._n_stages_accumulated} stages, sum={fisher_sum:.2e})")
 
     def _compute_ewc_loss(self) -> torch.Tensor:
+        """Raw EWC penalty: λ * Σ F_i * (θ_i - θ*_i)².
+
+        No per-element normalization — the original EWC paper uses the raw sum.
+        Each parameter gets its own gradient contribution: λ * 2 * F_i * δ_i.
+        Normalizing by 2.6B parameters kills this gradient.
+        """
         ewc_loss = torch.tensor(0.0, device=self.device)
         if not self.fisher:
             return ewc_loss
-        total_elements = 0
         for name, param in self.model.named_parameters():
             if name in self.fisher:
                 ewc_loss += (
-                    self.fisher[name] * (param - self.prev_params[name]).pow(2)
+                    self.fisher[name].float() * (param.float() - self.prev_params[name].float()).pow(2)
                 ).sum()
-                total_elements += param.numel()
-        if total_elements > 0:
-            ewc_loss = ewc_loss / total_elements
         return ewc_loss * self.config.training.ewc_lambda
 
 
