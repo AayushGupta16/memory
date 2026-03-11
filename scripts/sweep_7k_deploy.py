@@ -180,17 +180,15 @@ def sweep_sgn_thresholds():
 
 
 @app.local_entrypoint()
-def trigger():
-    """Trigger both sweeps. They run on Modal even if this client disconnects."""
-    print("Spawning both sweeps on Modal (fire-and-forget)...")
+def main():
+    """Launch both sweeps in parallel and wait for results."""
+    print("Launching LR + threshold sweeps in parallel (2 GPUs)...")
     lr_future = sweep_lr_7k.spawn()
     thresh_future = sweep_sgn_thresholds.spawn()
-    print(f"  LR sweep spawned: {lr_future.object_id}")
-    print(f"  Threshold sweep spawned: {thresh_future.object_id}")
-    print("\nBoth running on Modal. Results will be saved to volume 'sgn-outputs':")
-    print("  /outputs/sweep_7k_lr.json")
-    print("  /outputs/sweep_7k_thresholds.json")
-    print("\nYou can close your laptop. Check results later with:")
-    print("  uv run modal volume ls sgn-outputs")
-    print("  uv run modal volume get sgn-outputs sweep_7k_lr.json outputs/sweep_7k_lr.json")
-    print("  uv run modal volume get sgn-outputs sweep_7k_thresholds.json outputs/sweep_7k_thresholds.json")
+    print("  Both spawned, waiting...")
+
+    lr_future.get()
+    print("  ✓ LR sweep complete")
+    thresh_future.get()
+    print("  ✓ Threshold sweep complete")
+    print("\nResults on volume: sweep_7k_lr.json, sweep_7k_thresholds.json")

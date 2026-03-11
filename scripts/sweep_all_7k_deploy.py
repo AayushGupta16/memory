@@ -141,17 +141,20 @@ def sweep_method(method: str, lr_values: list[float]):
 
 
 @app.local_entrypoint()
-def trigger():
-    """Fire-and-forget: spawn all 4 method sweeps in parallel."""
-    print("Spawning 4-method 7K LR sweep (fire-and-forget)...")
+def main():
+    """Launch all 4 method sweeps in parallel and wait for results."""
+    import json
+
+    print("Launching 4-method 7K LR sweep in parallel...")
     futures = {}
     for method, lrs in METHOD_LRS.items():
-        f = sweep_method.spawn(method=method, lr_values=lrs)
-        futures[method] = f
-        print(f"  {method}: {f.object_id}")
+        futures[method] = sweep_method.spawn(method=method, lr_values=lrs)
+        print(f"  Spawned {method}")
 
-    print("\nAll 4 GPUs running. Results will appear in Modal volume 'sgn-outputs':")
-    for method in METHOD_LRS:
-        print(f"  sweep_7k_{method}.json")
-    print("\nCheck later with:")
-    print("  uv run modal volume ls sgn-outputs")
+    print(f"\nWaiting for {len(futures)} GPUs to finish...")
+    for method, future in futures.items():
+        future.get()
+        print(f"  ✓ {method} complete")
+
+    print("\nAll done. Results saved to Modal volume 'sgn-outputs'.")
+    print("Download with: uv run python scripts/make_figures.py")
