@@ -318,8 +318,8 @@ def collect_results(method_results: list[dict]) -> dict:
 
 @app.local_entrypoint()
 def main(
-    n_train: int = 5000,
-    epochs: int = 2,
+    n_train: int = 7000,
+    epochs: int = 1,
     methods: str = "vanilla,sgn,ewc,lora",
 ):
     method_list = [m.strip() for m in methods.split(",")]

@@ -59,9 +59,9 @@ class TrainingConfig:
     output_dir: str = "outputs"
 
     # LoRA-specific
-    lora_rank: int = 8
-    lora_alpha: int = 16
-    lora_lr: float = 1e-6
+    lora_rank: int = 4
+    lora_alpha: int = 8
+    lora_lr: float = 5e-7
 
     # EWC-specific
     ewc_lambda: float = 10.0
