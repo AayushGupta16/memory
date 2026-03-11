@@ -175,6 +175,59 @@ def load_safety(n_train: int = 5000, n_eval: int = 500) -> dict[str, list[str]]:
 
 
 # ---------------------------------------------------------------------------
+# Additional domains (for dev/test split: tune on 2, test on 6)
+# ---------------------------------------------------------------------------
+
+
+def load_finance(n_train: int = 5000, n_eval: int = 500) -> dict[str, list[str]]:
+    """Financial Q&A — Finance Alpaca."""
+    ds = load_dataset("gbharti/finance-alpaca", split="train")
+    texts = []
+    for ex in ds:
+        text = ex.get("text", "")
+        if not text:
+            instruction = ex.get("instruction", "")
+            inp = ex.get("input", "")
+            output = ex.get("output", "")
+            text = f"### Instruction:\n{instruction}\n### Response:\n{output}"
+        if len(text) > 50:
+            texts.append(text)
+        if len(texts) >= n_train + n_eval:
+            break
+    return {"train": texts[:n_train], "eval": texts[n_train : n_train + n_eval]}
+
+
+def load_science(n_train: int = 5000, n_eval: int = 500) -> dict[str, list[str]]:
+    """Science Q&A — SciQ (crowdsourced science exam questions)."""
+    ds = load_dataset("allenai/sciq", split="train")
+    texts = []
+    for ex in ds:
+        q = ex.get("question", "")
+        answer = ex.get("correct_answer", "")
+        support = ex.get("support", "")
+        text = f"Question: {q}\nAnswer: {answer}"
+        if support:
+            text += f"\nExplanation: {support}"
+        texts.append(text)
+        if len(texts) >= n_train + n_eval:
+            break
+    return {"train": texts[:n_train], "eval": texts[n_train : n_train + n_eval]}
+
+
+def load_summarization(n_train: int = 5000, n_eval: int = 500) -> dict[str, list[str]]:
+    """Summarization — XSum (BBC articles with one-sentence summaries)."""
+    ds = load_dataset("EdinburghNLP/xsum", split="train")
+    texts = []
+    for ex in ds:
+        doc = ex.get("document", "")[:1500]
+        summary = ex.get("summary", "")
+        texts.append(f"Article: {doc}\n\nSummary: {summary}")
+        if len(texts) >= n_train + n_eval:
+            break
+    return {"train": texts[:n_train], "eval": texts[n_train : n_train + n_eval]}
+
+
+# ---------------------------------------------------------------------------
 # Track 2 domains (intersecting / conflict-testing)
 # ---------------------------------------------------------------------------
 
@@ -249,15 +302,24 @@ def load_safety_eval_benign(n: int = 200) -> list[str]:
 
 
 DOMAIN_LOADERS = {
+    # Dev domains (hyperparameter tuning)
     "medical": load_medical,
     "legal": load_legal,
+    # Test domains (held-out, never tuned on)
     "code": load_code,
     "creative_writing": load_creative_writing,
     "math": load_math,
     "safety": load_safety,
+    "finance": load_finance,
+    "science": load_science,
+    "summarization": load_summarization,
+    # Track 2 domains
     "instruct": load_instruct,
     "safety_refusal": load_safety_refusal,
 }
+
+DEV_DOMAINS = ["medical", "legal"]
+TEST_DOMAINS = ["code", "creative_writing", "math", "safety", "finance", "science", "summarization"]
 
 
 def load_domain(name: str, n_train: int = 5000, n_eval: int = 500, n_ref: int = 2000) -> DomainData:

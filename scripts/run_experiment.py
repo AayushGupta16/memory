@@ -44,7 +44,12 @@ image = (
 model_volume = modal.Volume.from_name("sgn-model-cache", create_if_missing=True)
 output_volume = modal.Volume.from_name("sgn-outputs", create_if_missing=True)
 
-DOMAINS = ["medical", "legal", "code", "creative_writing", "math", "safety"]
+# Dev domains (used for hyperparameter tuning — report separately)
+DEV_DOMAINS = ["medical", "legal"]
+# Test domains (held-out — main reported results)
+TEST_DOMAINS = ["code", "creative_writing", "math", "safety", "finance", "science"]
+# Full pipeline runs dev then test
+DOMAINS = DEV_DOMAINS + TEST_DOMAINS
 
 
 # ---------------------------------------------------------------------------
