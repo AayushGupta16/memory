@@ -45,6 +45,7 @@ class SGNTrainer:
         self.lr_mask = lr_mask  # LRMask object (compact) or None
         self.device = device
         self.optimizer = self._build_optimizer()
+        self.scheduler = None
 
     def _build_optimizer(self) -> torch.optim.Optimizer:
         params = [p for p in self.model.parameters() if p.requires_grad]
@@ -54,16 +55,32 @@ class SGNTrainer:
             weight_decay=self.config.training.weight_decay,
         )
 
+    def _build_scheduler(self, num_training_steps: int):
+        """Cosine annealing with warmup."""
+        from torch.optim.lr_scheduler import CosineAnnealingLR, SequentialLR, LinearLR
+
+        warmup_steps = min(self.config.training.warmup_steps, num_training_steps // 5)
+        if warmup_steps > 0 and num_training_steps > warmup_steps:
+            warmup = LinearLR(self.optimizer, start_factor=0.1, total_iters=warmup_steps)
+            cosine = CosineAnnealingLR(self.optimizer, T_max=num_training_steps - warmup_steps, eta_min=0)
+            self.scheduler = SequentialLR(self.optimizer, [warmup, cosine], milestones=[warmup_steps])
+        else:
+            self.scheduler = CosineAnnealingLR(self.optimizer, T_max=max(num_training_steps, 1), eta_min=0)
+
     def train_stage(
         self,
         train_dataloader: DataLoader,
         stage_config: StageConfig,
     ) -> dict[str, float]:
-        """Train one post-training stage with update masking."""
+        """Train one post-training stage with update masking + cosine LR schedule."""
         self.model.train()
         total_loss = 0.0
         n_steps = 0
         accum_steps = stage_config.gradient_accumulation_steps
+
+        total_batches = len(train_dataloader) * stage_config.epochs
+        num_opt_steps = total_batches // accum_steps
+        self._build_scheduler(num_opt_steps)
 
         for epoch in range(stage_config.epochs):
             pbar = tqdm(
@@ -90,10 +107,13 @@ class SGNTrainer:
                     )
                     self._masked_step()
                     self.optimizer.zero_grad()
+                    if self.scheduler:
+                        self.scheduler.step()
                     n_steps += 1
 
                 total_loss += loss.item() * accum_steps
-                pbar.set_postfix(loss=f"{total_loss / max(n_steps * accum_steps, 1):.4f}")
+                cur_lr = self.optimizer.param_groups[0]["lr"]
+                pbar.set_postfix(loss=f"{total_loss / max(n_steps * accum_steps, 1):.4f}", lr=f"{cur_lr:.1e}")
 
             # Handle leftover gradients
             if (step + 1) % accum_steps != 0:
@@ -329,6 +349,11 @@ class LoRATrainer:
             lr=lora_lr,
             weight_decay=config.training.weight_decay,
         )
+        self.scheduler = None
+
+    def _build_scheduler(self, num_training_steps: int):
+        from torch.optim.lr_scheduler import CosineAnnealingLR
+        self.scheduler = CosineAnnealingLR(self.optimizer, T_max=max(num_training_steps, 1), eta_min=0)
 
     def train_stage(
         self,
@@ -339,6 +364,9 @@ class LoRATrainer:
         total_loss = 0.0
         n_steps = 0
         accum_steps = stage_config.gradient_accumulation_steps
+
+        total_batches = len(train_dataloader) * stage_config.epochs
+        self._build_scheduler(total_batches // accum_steps)
 
         for epoch in range(stage_config.epochs):
             pbar = tqdm(
@@ -364,6 +392,8 @@ class LoRATrainer:
                     )
                     self.optimizer.step()
                     self.optimizer.zero_grad()
+                    if self.scheduler:
+                        self.scheduler.step()
                     n_steps += 1
 
                 total_loss += loss.item() * accum_steps
