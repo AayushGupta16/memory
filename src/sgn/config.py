@@ -63,8 +63,8 @@ class TrainingConfig:
     lora_alpha: int = 8
     lora_lr: float = 5e-7
 
-    # EWC-specific
-    ewc_lambda: float = 10.0
+    # EWC-specific (lambda is high because penalty is normalized per-element)
+    ewc_lambda: float = 1e8
     ewc_lr: float = 2e-7
 
     # KL-specific

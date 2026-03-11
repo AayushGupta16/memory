@@ -149,12 +149,20 @@ class VanillaTrainer(SGNTrainer):
 
 
 class EWCTrainer(SGNTrainer):
-    """EWC baseline: adds Fisher-based quadratic penalty to loss."""
+    """EWC baseline: Online EWC with accumulated Fisher across stages.
+
+    Standard EWC (Kirkpatrick 2017) keeps separate Fisher/param snapshots
+    per task. Online EWC (Schwarz 2018) accumulates a running Fisher and
+    a running parameter anchor, which is more memory-efficient and the
+    standard approach for multi-stage pipelines.
+    """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Accumulated across all prior stages
         self.fisher: dict[str, torch.Tensor] = {}
         self.prev_params: dict[str, torch.Tensor] = {}
+        self._n_stages_accumulated: int = 0
 
     def _build_optimizer(self) -> torch.optim.Optimizer:
         params = [p for p in self.model.parameters() if p.requires_grad]
@@ -162,15 +170,16 @@ class EWCTrainer(SGNTrainer):
         return torch.optim.AdamW(params, lr=lr, weight_decay=self.config.training.weight_decay)
 
     def compute_fisher(self, dataloader: DataLoader, n_samples: int = 200) -> None:
-        """Compute diagonal Fisher information after a stage."""
-        self.fisher = {}
-        self.prev_params = {}
+        """Compute Fisher for current stage and ACCUMULATE with prior stages.
+
+        Uses Online EWC: running average of Fisher, updated anchor params.
+        """
+        new_fisher: dict[str, torch.Tensor] = {}
 
         self.model.eval()
         for name, param in self.model.named_parameters():
             if param.requires_grad:
-                self.fisher[name] = torch.zeros_like(param)
-                self.prev_params[name] = param.data.clone()
+                new_fisher[name] = torch.zeros_like(param)
 
         count = 0
         for batch in tqdm(dataloader, desc="Computing Fisher", total=n_samples):
@@ -187,11 +196,25 @@ class EWCTrainer(SGNTrainer):
 
             for name, param in self.model.named_parameters():
                 if param.requires_grad and param.grad is not None:
-                    self.fisher[name] += param.grad.data.pow(2)
+                    new_fisher[name] += param.grad.data.pow(2)
             count += 1
 
-        for name in self.fisher:
-            self.fisher[name] /= max(count, 1)
+        for name in new_fisher:
+            new_fisher[name] /= max(count, 1)
+
+        # Accumulate: running sum of Fisher (Online EWC)
+        for name, param in self.model.named_parameters():
+            if name in new_fisher:
+                if name in self.fisher:
+                    self.fisher[name] = self.fisher[name] + new_fisher[name]
+                else:
+                    self.fisher[name] = new_fisher[name]
+                # Anchor at current params
+                self.prev_params[name] = param.data.clone()
+
+        self._n_stages_accumulated += 1
+        fisher_sum = sum(v.sum().item() for v in self.fisher.values())
+        print(f"  Fisher accumulated ({self._n_stages_accumulated} stages, sum={fisher_sum:.2e})")
 
     def train_stage(
         self,
@@ -248,14 +271,24 @@ class EWCTrainer(SGNTrainer):
         }
 
     def _compute_ewc_loss(self) -> torch.Tensor:
+        """Compute normalized EWC penalty.
+
+        Raw EWC: λ * Σ F_i * (θ_i - θ*_i)²
+        Normalized: λ * mean(F_i * (θ_i - θ*_i)²) so it's scale-independent.
+        """
         ewc_loss = torch.tensor(0.0, device=self.device)
         if not self.fisher:
             return ewc_loss
+        total_elements = 0
         for name, param in self.model.named_parameters():
             if name in self.fisher:
                 ewc_loss += (
                     self.fisher[name] * (param - self.prev_params[name]).pow(2)
                 ).sum()
+                total_elements += param.numel()
+        # Normalize by parameter count so lambda doesn't depend on model size
+        if total_elements > 0:
+            ewc_loss = ewc_loss / total_elements
         return ewc_loss * self.config.training.ewc_lambda
 
 
