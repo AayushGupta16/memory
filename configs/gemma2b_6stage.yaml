@@ -24,9 +24,9 @@ training:
   max_grad_norm: 1.0
   save_every_stage: true
   output_dir: "outputs"
-  lora_rank: 16
-  lora_alpha: 32
-  ewc_lambda: 1000.0
+  lora_rank: 8
+  lora_alpha: 16
+  ewc_lambda: 10.0
   kl_coeff: 0.1
 
 stages:
@@ -35,7 +35,7 @@ stages:
     num_train_samples: 5000
     num_eval_samples: 500
     num_reference_samples: 2000
-    epochs: 3
+    epochs: 2
     batch_size: 4
     gradient_accumulation_steps: 4
 
@@ -45,7 +45,7 @@ stages:
     num_train_samples: 5000
     num_eval_samples: 500
     num_reference_samples: 2000
-    epochs: 3
+    epochs: 2
     batch_size: 4
     gradient_accumulation_steps: 4
 
@@ -54,7 +54,7 @@ stages:
     num_train_samples: 5000
     num_eval_samples: 500
     num_reference_samples: 2000
-    epochs: 3
+    epochs: 2
     batch_size: 4
     gradient_accumulation_steps: 4
 
@@ -63,7 +63,7 @@ stages:
     num_train_samples: 5000
     num_eval_samples: 500
     num_reference_samples: 2000
-    epochs: 3
+    epochs: 2
     batch_size: 4
     gradient_accumulation_steps: 4
 
@@ -73,7 +73,7 @@ stages:
     num_train_samples: 5000
     num_eval_samples: 500
     num_reference_samples: 2000
-    epochs: 3
+    epochs: 2
     batch_size: 4
     gradient_accumulation_steps: 4
 
@@ -82,6 +82,6 @@ stages:
     num_train_samples: 5000
     num_eval_samples: 500
     num_reference_samples: 2000
-    epochs: 3
+    epochs: 2
     batch_size: 4
     gradient_accumulation_steps: 4
