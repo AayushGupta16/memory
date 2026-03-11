@@ -1,26 +1,20 @@
 """Feature-to-weight learning rate mask construction.
 
 Translates SAE feature classifications into per-parameter learning rate
-multipliers. Uses the SAE decoder matrix to define feature directions in
-activation space, then computes alignment between model weights and these
-directions.
+multipliers using a compact representation:
+  - dim_importance: (d_model,) vector of per-dimension multipliers from SAE decoder
+  - layer_blend: per-layer float controlling how much alignment modulation to apply
+  - layer_uniform: per-layer float for the uniform (non-aligned) component
 
-The result is a static dict of per-parameter LR multipliers, precomputed
-once per stage with no per-step overhead.
-
-Approach:
-  1. Assign each SAE feature an LR multiplier based on its classification
-  2. Compute a per-dimension importance vector via the SAE decoder: for each
-     dimension in the residual stream, aggregate the importance of features
-     that write to it (weighted by decoder magnitude)
-  3. For each model weight, determine its LR mask:
-     - Weights at/near the SAE layer: align with the per-dimension importance
-     - Weights far from the SAE layer: smooth falloff toward lr_shared
+The full per-element mask is computed lazily during training, never materialized
+all at once. This is mathematically equivalent to the old approach because the
+full-element tensors were always just broadcasts of the dim_importance vector —
+no unique per-element information existed.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -38,9 +32,79 @@ ALIGNMENT_WINDOW = 4
 
 
 @dataclass
-class LRMaskStats:
-    """Summary statistics for a generated LR mask."""
+class LayerMaskConfig:
+    """How to compute the mask for one transformer layer."""
 
+    blend: float  # 0.0 = fully uniform, 1.0 = fully aligned with dim_importance
+    uniform_scale: float  # the scalar used for the uniform component
+
+
+@dataclass
+class LRMask:
+    """Compact LR mask representation.
+
+    Stores:
+      - dim_importance: (d_model,) per-dimension multipliers from SAE decoder
+      - layers: per-layer config (blend factor + uniform scale)
+      - default_scale: for non-layer params (embeddings, final norm)
+      - d_model: model hidden dimension (for matching weight shapes)
+
+    get_mask_for_param() produces the exact same tensor as the old
+    full-materialization approach, but computes it lazily.
+    """
+
+    dim_importance: torch.Tensor  # (d_model,)
+    layers: dict[int, LayerMaskConfig] = field(default_factory=dict)
+    default_scale: float = 0.3
+    d_model: int = 0
+
+    def get_mask_for_param(self, name: str, param: torch.Tensor) -> torch.Tensor:
+        """Compute the mask for a single parameter on-the-fly.
+
+        Mathematically identical to the old full-materialization approach.
+        """
+        layer_idx = _extract_layer_idx(name)
+
+        if layer_idx is not None and layer_idx in self.layers:
+            cfg = self.layers[layer_idx]
+            if cfg.blend > 0:
+                aligned = self._expand_dim_importance(param)
+                uniform = torch.full(param.shape, cfg.uniform_scale,
+                                     device=param.device, dtype=param.dtype)
+                return cfg.blend * aligned + (1.0 - cfg.blend) * uniform
+            else:
+                return torch.full(param.shape, cfg.uniform_scale,
+                                  device=param.device, dtype=param.dtype)
+
+        return torch.full(param.shape, self.default_scale,
+                          device=param.device, dtype=param.dtype)
+
+    def _expand_dim_importance(self, param: torch.Tensor) -> torch.Tensor:
+        """Broadcast dim_importance to match a parameter's shape.
+
+        This replicates the old _compute_aligned_mask logic exactly.
+        """
+        dim_imp = self.dim_importance.to(param.device, dtype=param.dtype)
+        d_model = self.d_model
+
+        if param.dim() == 2:
+            out_dim, in_dim = param.shape
+            if in_dim == d_model:
+                return dim_imp.unsqueeze(0).expand(out_dim, -1)
+            elif out_dim == d_model:
+                return dim_imp.unsqueeze(1).expand(-1, in_dim)
+            else:
+                return torch.full(param.shape, dim_imp.mean().item(),
+                                  device=param.device, dtype=param.dtype)
+        elif param.dim() == 1 and param.shape[0] == d_model:
+            return dim_imp
+        else:
+            return torch.full(param.shape, dim_imp.mean().item(),
+                              device=param.device, dtype=param.dtype)
+
+
+@dataclass
+class LRMaskStats:
     n_params: int
     n_elements: int
     mean_multiplier: float
@@ -53,7 +117,6 @@ def compute_feature_importance(
     classification: FeatureClassification,
     config: PlasticityConfig,
 ) -> np.ndarray:
-    """Assign per-feature LR multiplier based on classification."""
     n_features = len(classification.contrastive_scores)
     importance = np.full(n_features, config.lr_shared, dtype=np.float32)
     importance[classification.plastic_indices] = config.lr_plastic
@@ -66,21 +129,12 @@ def compute_dimension_importance(
     feature_importance: np.ndarray,
     device: str = "cuda",
 ) -> torch.Tensor:
-    """Compute per-residual-stream-dimension importance from SAE decoder.
-
-    Each SAE feature writes to the residual stream via its decoder direction.
-    We aggregate: for each dimension d, sum |W_dec[f, d]| * importance[f].
-    Then normalize to the [lr_crystallized, lr_plastic] range.
-
-    Returns: (d_model,) tensor of per-dimension LR multipliers.
-    """
-    W_dec = sae.W_dec.detach().to(device).float()  # (n_features, d_model)
+    """Compute per-residual-stream-dimension importance from SAE decoder."""
+    W_dec = sae.W_dec.detach().to(device).float()
     imp = torch.tensor(feature_importance, device=device, dtype=torch.float32)
 
-    # Weighted sum of decoder magnitudes per dimension
-    dim_importance = (imp[:, None] * W_dec.abs()).sum(dim=0)  # (d_model,)
+    dim_importance = (imp[:, None] * W_dec.abs()).sum(dim=0)
 
-    # Normalize to [0, 1] then scale to LR range
     d_min, d_max = dim_importance.min(), dim_importance.max()
     if d_max - d_min > 1e-8:
         dim_importance = (dim_importance - d_min) / (d_max - d_min)
@@ -91,7 +145,7 @@ def compute_dimension_importance(
     lr_max = max(feature_importance)
     dim_importance = lr_min + dim_importance * (lr_max - lr_min)
 
-    return dim_importance
+    return dim_importance.cpu()
 
 
 def build_lr_mask(
@@ -102,17 +156,13 @@ def build_lr_mask(
     sae_layer_idx: int,
     device: str = "cuda",
     alignment_window: int = ALIGNMENT_WINDOW,
-) -> dict[str, torch.Tensor]:
-    """Build per-parameter learning rate multipliers.
+) -> LRMask:
+    """Build compact LR mask — instant, no per-element allocation.
 
-    Strategy:
-      - Layers within `alignment_window` of the SAE layer get alignment-based
-        masks (scaled by distance from SAE layer)
-      - Layers outside the window get uniform lr_shared with distance falloff
-      - Non-layer params (embeddings, final norm) get lr_shared
-
-    Returns dict mapping param names to multiplier tensors (same shape as param).
-    All tensors are on CPU for storage efficiency.
+    Matches the old full-materialization logic exactly:
+      - Layers within alignment_window: blend between aligned and uniform
+      - Layers outside: pure uniform with distance falloff
+      - Non-layer params: default_scale
     """
     feature_importance = compute_feature_importance(classification, config)
     dim_importance = compute_dimension_importance(sae, feature_importance, device=device)
@@ -120,93 +170,57 @@ def build_lr_mask(
     model_layers = _get_layer_indices(model)
     n_layers = len(model_layers) if model_layers else 1
 
-    lr_masks = {}
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-
-        layer_idx = _extract_layer_idx(name)
-
-        if layer_idx is not None:
-            distance = abs(layer_idx - sae_layer_idx)
-
-            if distance <= alignment_window:
-                # Blend between full alignment mask and uniform lr_shared
-                blend = 1.0 - (distance / (alignment_window + 1))
-                aligned = _compute_aligned_mask(param, dim_importance, config.lr_shared)
-                uniform = torch.full_like(aligned, config.lr_shared)
-                mask = blend * aligned + (1.0 - blend) * uniform
-            else:
-                # Far from SAE layer: use lr_shared with gentle distance falloff
-                falloff = max(0.5, 1.0 - (distance / n_layers) * 0.3)
-                mask = torch.full(param.shape, config.lr_shared * falloff, dtype=torch.float32)
+    layers = {}
+    for layer_idx in model_layers:
+        distance = abs(layer_idx - sae_layer_idx)
+        if distance <= alignment_window:
+            blend = 1.0 - (distance / (alignment_window + 1))
+            layers[layer_idx] = LayerMaskConfig(blend=blend, uniform_scale=config.lr_shared)
         else:
-            mask = torch.full(param.shape, config.lr_shared, dtype=torch.float32)
+            falloff = max(0.5, 1.0 - (distance / n_layers) * 0.3)
+            layers[layer_idx] = LayerMaskConfig(blend=0.0, uniform_scale=config.lr_shared * falloff)
 
-        lr_masks[name] = mask.cpu()
-
-    return lr_masks
-
-
-def summarize_lr_mask(lr_masks: dict[str, torch.Tensor]) -> LRMaskStats:
-    """Compute summary statistics for an LR mask."""
-    all_values = []
-    layer_values: dict[int, list[float]] = {}
-
-    for name, mask in lr_masks.items():
-        flat = mask.flatten().tolist()
-        all_values.extend(flat)
-        layer_idx = _extract_layer_idx(name)
-        if layer_idx is not None:
-            layer_values.setdefault(layer_idx, []).extend(flat)
-
-    all_arr = np.array(all_values)
-    layer_means = {k: float(np.mean(v)) for k, v in sorted(layer_values.items())}
-
-    return LRMaskStats(
-        n_params=len(lr_masks),
-        n_elements=len(all_values),
-        mean_multiplier=float(all_arr.mean()),
-        min_multiplier=float(all_arr.min()),
-        max_multiplier=float(all_arr.max()),
-        layer_means=layer_means,
+    return LRMask(
+        dim_importance=dim_importance,
+        layers=layers,
+        default_scale=config.lr_shared,
+        d_model=sae.cfg.d_in,
     )
 
 
-def _compute_aligned_mask(
-    param: torch.Tensor,
-    dim_importance: torch.Tensor,
-    default_lr: float,
-) -> torch.Tensor:
-    """Compute LR mask for a parameter aligned with residual stream dimensions.
+def summarize_lr_mask(lr_mask: LRMask, model: PreTrainedModel | None = None) -> LRMaskStats:
+    """Compute summary statistics. Samples a few params if model provided."""
+    layer_means: dict[int, list[float]] = {}
+    all_values = []
 
-    Weight matrices that read from or write to the residual stream get
-    per-column or per-row importance from dim_importance. Other params
-    get the mean importance.
-    """
-    d_model = dim_importance.shape[0]
-    device = dim_importance.device
+    if model is not None:
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            layer_idx = _extract_layer_idx(name)
+            with torch.no_grad():
+                mask = lr_mask.get_mask_for_param(name, param)
+                mean_val = mask.mean().item()
+            if layer_idx is not None:
+                layer_means.setdefault(layer_idx, []).append(mean_val)
+            all_values.append(mean_val)
 
-    if param.dim() == 2:
-        out_dim, in_dim = param.shape
-        if in_dim == d_model:
-            mask = dim_importance.unsqueeze(0).expand(out_dim, -1)
-        elif out_dim == d_model:
-            mask = dim_importance.unsqueeze(1).expand(-1, in_dim)
-        else:
-            mask = torch.full((out_dim, in_dim), dim_importance.mean().item(),
-                              device=device, dtype=torch.float32)
-    elif param.dim() == 1:
-        if param.shape[0] == d_model:
-            mask = dim_importance.clone()
-        else:
-            mask = torch.full(param.shape, dim_importance.mean().item(),
-                              device=device, dtype=torch.float32)
+        final_layer_means = {k: float(np.mean(v)) for k, v in sorted(layer_means.items())}
     else:
-        mask = torch.full(param.shape, dim_importance.mean().item(),
-                          device=device, dtype=torch.float32)
+        dim_vals = lr_mask.dim_importance.numpy()
+        all_values = list(dim_vals)
+        final_layer_means = {k: cfg.uniform_scale if cfg.blend == 0 else float(np.mean(dim_vals) * cfg.blend + cfg.uniform_scale * (1 - cfg.blend))
+                            for k, cfg in sorted(lr_mask.layers.items())}
 
-    return mask
+    arr = np.array(all_values) if all_values else np.array([lr_mask.default_scale])
+    return LRMaskStats(
+        n_params=len(all_values),
+        n_elements=0,
+        mean_multiplier=float(arr.mean()),
+        min_multiplier=float(arr.min()),
+        max_multiplier=float(arr.max()),
+        layer_means=final_layer_means,
+    )
 
 
 def _get_layer_indices(model) -> list[int]:
@@ -219,7 +233,6 @@ def _get_layer_indices(model) -> list[int]:
 
 
 def _extract_layer_idx(param_name: str) -> int | None:
-    """Extract layer index from parameter name like 'model.layers.20.mlp.gate_proj.weight'."""
     parts = param_name.split(".")
     for i, part in enumerate(parts):
         if part == "layers" and i + 1 < len(parts):

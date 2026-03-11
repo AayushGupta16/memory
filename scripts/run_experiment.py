@@ -203,7 +203,7 @@ def run_experiment(
                 lr_masks = build_lr_mask(base_model, sae, classification, config.plasticity,
                                         sae_layer, device=device)
                 plasticity_map.update_after_stage(domain, classification)
-                trainer = SGNTrainer(base_model, tokenizer, config, lr_masks=lr_masks, device=device)
+                trainer = SGNTrainer(base_model, tokenizer, config, lr_mask=lr_masks, device=device)
 
             elif method == "ewc":
                 if ewc_trainer is None:

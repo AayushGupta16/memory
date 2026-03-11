@@ -130,7 +130,7 @@ def run_single_stage_test(
         model, sae, classification, config.plasticity,
         sae_layer_idx=sae_layer, device=device,
     )
-    stats = summarize_lr_mask(lr_masks)
+    stats = summarize_lr_mask(lr_masks, model)
     print(f"  Parameters masked: {stats.n_params}")
     print(f"  Total elements:    {stats.n_elements:,}")
     print(f"  Mean multiplier:   {stats.mean_multiplier:.4f}")
@@ -162,7 +162,7 @@ def run_single_stage_test(
         batch_size=batch_size,
         gradient_accumulation_steps=4,
     )
-    trainer = SGNTrainer(model, tokenizer, config, lr_masks=lr_masks, device=device)
+    trainer = SGNTrainer(model, tokenizer, config, lr_mask=lr_masks, device=device)
     train_result = trainer.train_stage(train_dl, stage_cfg)
     print(f"  Training loss: {train_result['loss']:.4f}")
     print(f"  Steps: {train_result['n_steps']}")

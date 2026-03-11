@@ -118,7 +118,7 @@ def run_sanity_check(
     print(f"  Plastic: {len(classification.plastic_indices)}, Crystallized: {len(classification.crystallized_indices)}")
 
     lr_masks = build_lr_mask(base_model, sae, classification, config.plasticity, sae_layer, device=device)
-    stats = summarize_lr_mask(lr_masks)
+    stats = summarize_lr_mask(lr_masks, base_model)
     print(f"  LR mask mean: {stats.mean_multiplier:.4f}, range: [{stats.min_multiplier:.4f}, {stats.max_multiplier:.4f}]")
 
     del sae
@@ -162,7 +162,7 @@ def run_sanity_check(
     base_model.load_state_dict(base_state)
     base_model.gradient_checkpointing_enable()
 
-    sgn_trainer = SGNTrainer(base_model, tokenizer, config, lr_masks=lr_masks, device=device)
+    sgn_trainer = SGNTrainer(base_model, tokenizer, config, lr_mask=lr_masks, device=device)
     sgn_result = sgn_trainer.train_stage(train_dl, stage_cfg)
 
     sgn_domain_ppl = evaluate_perplexity(base_model, tokenizer, eval_texts, max_seq_len=max_seq_len, device=device)

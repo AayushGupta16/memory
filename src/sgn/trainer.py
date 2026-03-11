@@ -36,20 +36,15 @@ class SGNTrainer:
         model: PreTrainedModel,
         tokenizer: PreTrainedTokenizer,
         config: ExperimentConfig,
-        lr_masks: dict[str, torch.Tensor] | None = None,
+        lr_mask=None,
         device: str = "cuda",
     ):
         self.model = model
         self.tokenizer = tokenizer
         self.config = config
-        self.lr_masks = lr_masks or {}
+        self.lr_mask = lr_mask  # LRMask object (compact) or None
         self.device = device
         self.optimizer = self._build_optimizer()
-
-        # Cache mask tensors on the right device/dtype for speed
-        self._masks_cache: dict[str, torch.Tensor] = {}
-        for name, mask in self.lr_masks.items():
-            self._masks_cache[name] = mask
 
     def _build_optimizer(self) -> torch.optim.Optimizer:
         params = [p for p in self.model.parameters() if p.requires_grad]
@@ -120,28 +115,27 @@ class SGNTrainer:
         2. Let Adam step normally
         3. Blend: param = old + mask * (new - old)
 
-        Crystallized weights (mask≈0.05) barely move.
-        Plastic weights (mask=1.0) move fully.
+        The mask is computed lazily from the compact LRMask object —
+        only one parameter's mask is in memory at a time.
         """
-        if not self._masks_cache:
+        if self.lr_mask is None:
             self.optimizer.step()
             return
 
-        # Snapshot weights that have masks
+        # Snapshot trainable weights
         snapshots = {}
         for name, param in self.model.named_parameters():
-            if name in self._masks_cache and param.requires_grad:
+            if param.requires_grad:
                 snapshots[name] = param.data.clone()
 
-        # Normal optimizer step
         self.optimizer.step()
 
-        # Blend update based on mask
+        # Blend update based on mask (computed lazily per-param)
         with torch.no_grad():
             for name, param in self.model.named_parameters():
                 if name in snapshots:
                     old = snapshots[name]
-                    mask = self._masks_cache[name].to(param.device, dtype=param.dtype)
+                    mask = self.lr_mask.get_mask_for_param(name, param)
                     delta = param.data - old
                     param.data = old + mask * delta
 
@@ -150,8 +144,8 @@ class VanillaTrainer(SGNTrainer):
     """Vanilla fine-tuning baseline (no LR masking)."""
 
     def __init__(self, *args, **kwargs):
-        kwargs.pop("lr_masks", None)
-        super().__init__(*args, lr_masks=None, **kwargs)
+        kwargs.pop("lr_mask", None)
+        super().__init__(*args, lr_mask=None, **kwargs)
 
 
 class EWCTrainer(SGNTrainer):
