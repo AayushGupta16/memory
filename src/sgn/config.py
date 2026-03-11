@@ -30,9 +30,9 @@ class PlasticityConfig:
     plastic_percentile: float = 90.0
     crystallized_percentile: float = 10.0
     lr_plastic: float = 1.0
-    lr_crystallized: float = 0.01
-    lr_shared: float = 0.1
-    lr_base: float = 2e-5
+    lr_crystallized: float = 0.05
+    lr_shared: float = 0.3
+    lr_base: float = 5e-6
 
 
 @dataclass

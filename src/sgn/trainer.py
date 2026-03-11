@@ -19,7 +19,7 @@ from tqdm import tqdm
 if TYPE_CHECKING:
     from transformers import PreTrainedModel, PreTrainedTokenizer
 
-    from .config import ExperimentConfig
+    from .config import ExperimentConfig, StageConfig
 
 
 class SGNTrainer:
@@ -38,7 +38,6 @@ class SGNTrainer:
         self.config = config
         self.lr_masks = lr_masks or {}
         self.device = device
-
         self.optimizer = self._build_optimizer()
 
     def _build_optimizer(self) -> torch.optim.Optimizer:
@@ -49,59 +48,90 @@ class SGNTrainer:
             weight_decay=self.config.training.weight_decay,
         )
 
-    def train_stage(self, train_dataloader: DataLoader, stage_name: str) -> dict[str, float]:
+    def train_stage(
+        self,
+        train_dataloader: DataLoader,
+        stage_config: StageConfig,
+    ) -> dict[str, float]:
         """Train one post-training stage with LR masking."""
         self.model.train()
         total_loss = 0.0
         n_steps = 0
-        accum_steps = self.config.training.gradient_accumulation_steps
+        accum_steps = stage_config.gradient_accumulation_steps
 
-        for epoch in range(self.config.stages[0].epochs if self.config.stages else 3):
-            pbar = tqdm(train_dataloader, desc=f"Stage {stage_name} | Epoch {epoch + 1}")
+        for epoch in range(stage_config.epochs):
+            pbar = tqdm(
+                train_dataloader,
+                desc=f"[{stage_config.name}] Epoch {epoch + 1}/{stage_config.epochs}",
+            )
+            self.optimizer.zero_grad()
+
             for step, batch in enumerate(pbar):
                 batch = {k: v.to(self.device) for k, v in batch.items()}
 
-                outputs = self.model(**batch, labels=batch["input_ids"])
+                outputs = self.model(
+                    input_ids=batch["input_ids"],
+                    attention_mask=batch["attention_mask"],
+                    labels=batch["labels"],
+                )
                 loss = outputs.loss / accum_steps
                 loss.backward()
 
                 if (step + 1) % accum_steps == 0:
                     self._apply_lr_masks()
-
                     torch.nn.utils.clip_grad_norm_(
                         self.model.parameters(),
                         self.config.training.max_grad_norm,
                     )
                     self.optimizer.step()
                     self.optimizer.zero_grad()
+                    n_steps += 1
 
                 total_loss += loss.item() * accum_steps
-                n_steps += 1
-                pbar.set_postfix(loss=f"{total_loss / n_steps:.4f}")
+                pbar.set_postfix(loss=f"{total_loss / max(n_steps * accum_steps, 1):.4f}")
 
-        return {"loss": total_loss / max(n_steps, 1)}
+            # Handle leftover gradients
+            if (step + 1) % accum_steps != 0:
+                self._apply_lr_masks()
+                torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(),
+                    self.config.training.max_grad_norm,
+                )
+                self.optimizer.step()
+                self.optimizer.zero_grad()
+                n_steps += 1
+
+        avg_loss = total_loss / max(n_steps * accum_steps, 1)
+        return {"loss": avg_loss, "n_steps": n_steps}
 
     def _apply_lr_masks(self) -> None:
         """Scale gradients by LR masks before optimizer step."""
         if not self.lr_masks:
             return
-
         for name, param in self.model.named_parameters():
             if param.grad is not None and name in self.lr_masks:
-                mask = self.lr_masks[name].to(param.grad.device)
+                mask = self.lr_masks[name].to(param.grad.device, dtype=param.grad.dtype)
                 param.grad.mul_(mask)
 
 
+class VanillaTrainer(SGNTrainer):
+    """Vanilla fine-tuning baseline (no LR masking)."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.pop("lr_masks", None)
+        super().__init__(*args, lr_masks=None, **kwargs)
+
+
 class EWCTrainer(SGNTrainer):
-    """EWC baseline: adds Fisher-based quadratic penalty."""
+    """EWC baseline: adds Fisher-based quadratic penalty to loss."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fisher: dict[str, torch.Tensor] = {}
         self.prev_params: dict[str, torch.Tensor] = {}
 
-    def compute_fisher(self, dataloader: DataLoader) -> None:
-        """Compute Fisher information matrix diagonal after a stage."""
+    def compute_fisher(self, dataloader: DataLoader, n_samples: int = 200) -> None:
+        """Compute diagonal Fisher information after a stage."""
         self.fisher = {}
         self.prev_params = {}
 
@@ -111,23 +141,85 @@ class EWCTrainer(SGNTrainer):
                 self.fisher[name] = torch.zeros_like(param)
                 self.prev_params[name] = param.data.clone()
 
-        n_samples = 0
-        for batch in tqdm(dataloader, desc="Computing Fisher"):
+        count = 0
+        for batch in tqdm(dataloader, desc="Computing Fisher", total=n_samples):
+            if count >= n_samples:
+                break
             batch = {k: v.to(self.device) for k, v in batch.items()}
             self.model.zero_grad()
-            outputs = self.model(**batch, labels=batch["input_ids"])
+            outputs = self.model(
+                input_ids=batch["input_ids"],
+                attention_mask=batch["attention_mask"],
+                labels=batch["labels"],
+            )
             outputs.loss.backward()
 
             for name, param in self.model.named_parameters():
                 if param.requires_grad and param.grad is not None:
                     self.fisher[name] += param.grad.data.pow(2)
-            n_samples += 1
+            count += 1
 
         for name in self.fisher:
-            self.fisher[name] /= max(n_samples, 1)
+            self.fisher[name] /= max(count, 1)
+
+    def train_stage(
+        self,
+        train_dataloader: DataLoader,
+        stage_config: StageConfig,
+    ) -> dict[str, float]:
+        """Train with EWC penalty added to loss."""
+        self.model.train()
+        total_loss = 0.0
+        total_ewc = 0.0
+        n_steps = 0
+        accum_steps = stage_config.gradient_accumulation_steps
+
+        for epoch in range(stage_config.epochs):
+            pbar = tqdm(
+                train_dataloader,
+                desc=f"[{stage_config.name}/EWC] Epoch {epoch + 1}/{stage_config.epochs}",
+            )
+            self.optimizer.zero_grad()
+
+            for step, batch in enumerate(pbar):
+                batch = {k: v.to(self.device) for k, v in batch.items()}
+
+                outputs = self.model(
+                    input_ids=batch["input_ids"],
+                    attention_mask=batch["attention_mask"],
+                    labels=batch["labels"],
+                )
+                ce_loss = outputs.loss / accum_steps
+                ewc_loss = self._compute_ewc_loss() / accum_steps
+                loss = ce_loss + ewc_loss
+                loss.backward()
+
+                if (step + 1) % accum_steps == 0:
+                    torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(),
+                        self.config.training.max_grad_norm,
+                    )
+                    self.optimizer.step()
+                    self.optimizer.zero_grad()
+                    n_steps += 1
+
+                total_loss += ce_loss.item() * accum_steps
+                total_ewc += ewc_loss.item() * accum_steps
+                pbar.set_postfix(
+                    ce=f"{total_loss / max(n_steps, 1):.4f}",
+                    ewc=f"{total_ewc / max(n_steps, 1):.6f}",
+                )
+
+        return {
+            "loss": total_loss / max(n_steps, 1),
+            "ewc_loss": total_ewc / max(n_steps, 1),
+            "n_steps": n_steps,
+        }
 
     def _compute_ewc_loss(self) -> torch.Tensor:
         ewc_loss = torch.tensor(0.0, device=self.device)
+        if not self.fisher:
+            return ewc_loss
         for name, param in self.model.named_parameters():
             if name in self.fisher:
                 ewc_loss += (
@@ -146,3 +238,76 @@ class KLPenaltyTrainer(SGNTrainer):
             self.reference_model.eval()
             for p in self.reference_model.parameters():
                 p.requires_grad = False
+
+    def train_stage(
+        self,
+        train_dataloader: DataLoader,
+        stage_config: StageConfig,
+    ) -> dict[str, float]:
+        """Train with KL divergence penalty against reference model."""
+        if self.reference_model is None:
+            return super().train_stage(train_dataloader, stage_config)
+
+        self.model.train()
+        total_loss = 0.0
+        total_kl = 0.0
+        n_steps = 0
+        accum_steps = stage_config.gradient_accumulation_steps
+
+        for epoch in range(stage_config.epochs):
+            pbar = tqdm(
+                train_dataloader,
+                desc=f"[{stage_config.name}/KL] Epoch {epoch + 1}/{stage_config.epochs}",
+            )
+            self.optimizer.zero_grad()
+
+            for step, batch in enumerate(pbar):
+                batch = {k: v.to(self.device) for k, v in batch.items()}
+
+                outputs = self.model(
+                    input_ids=batch["input_ids"],
+                    attention_mask=batch["attention_mask"],
+                    labels=batch["labels"],
+                )
+                ce_loss = outputs.loss / accum_steps
+
+                with torch.no_grad():
+                    ref_outputs = self.reference_model(
+                        input_ids=batch["input_ids"],
+                        attention_mask=batch["attention_mask"],
+                    )
+                ref_logits = ref_outputs.logits.detach()
+                kl_loss = (
+                    F.kl_div(
+                        F.log_softmax(outputs.logits / 1.0, dim=-1),
+                        F.softmax(ref_logits / 1.0, dim=-1),
+                        reduction="batchmean",
+                    )
+                    * self.config.training.kl_coeff
+                    / accum_steps
+                )
+
+                loss = ce_loss + kl_loss
+                loss.backward()
+
+                if (step + 1) % accum_steps == 0:
+                    torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(),
+                        self.config.training.max_grad_norm,
+                    )
+                    self.optimizer.step()
+                    self.optimizer.zero_grad()
+                    n_steps += 1
+
+                total_loss += ce_loss.item() * accum_steps
+                total_kl += kl_loss.item() * accum_steps
+                pbar.set_postfix(
+                    ce=f"{total_loss / max(n_steps, 1):.4f}",
+                    kl=f"{total_kl / max(n_steps, 1):.6f}",
+                )
+
+        return {
+            "loss": total_loss / max(n_steps, 1),
+            "kl_loss": total_kl / max(n_steps, 1),
+            "n_steps": n_steps,
+        }

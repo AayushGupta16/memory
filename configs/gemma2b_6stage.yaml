@@ -12,9 +12,9 @@ plasticity:
   plastic_percentile: 90.0
   crystallized_percentile: 10.0
   lr_plastic: 1.0
-  lr_crystallized: 0.01
-  lr_shared: 0.1
-  lr_base: 2.0e-5
+  lr_crystallized: 0.05
+  lr_shared: 0.3
+  lr_base: 5.0e-6
 
 training:
   method: "sgn"
