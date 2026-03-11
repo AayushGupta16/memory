@@ -197,6 +197,11 @@ class EWCTrainer(BaseTrainer):
         lr = self.config.training.ewc_lr or self.config.plasticity.lr_base
         return torch.optim.AdamW(params, lr=lr, weight_decay=self.config.training.weight_decay)
 
+    def _move_fisher_to_gpu(self):
+        """Move Fisher and anchors to GPU for fast loss computation during training."""
+        self._gpu_fisher = {n: v.to(self.device) for n, v in self.fisher.items()}
+        self._gpu_prev = {n: v.to(self.device) for n, v in self.prev_params.items()}
+
     def compute_loss(self, batch: dict) -> torch.Tensor:
         outputs = self.model(
             input_ids=batch["input_ids"],
@@ -246,22 +251,26 @@ class EWCTrainer(BaseTrainer):
         self._n_stages_accumulated += 1
         fisher_sum = sum(v.sum().item() for v in self.fisher.values())
         print(f"  Fisher accumulated ({self._n_stages_accumulated} stages, sum={fisher_sum:.2e})")
+        # Invalidate GPU cache so it's refreshed before next training
+        if hasattr(self, '_gpu_fisher'):
+            del self._gpu_fisher, self._gpu_prev
+
+    def train_stage(self, train_dataloader, stage_config):
+        """Move Fisher to GPU once before training, then use base loop."""
+        if self.fisher and not hasattr(self, '_gpu_fisher'):
+            self._move_fisher_to_gpu()
+        return super().train_stage(train_dataloader, stage_config)
 
     def _compute_ewc_loss(self) -> torch.Tensor:
-        """Raw EWC penalty: λ * Σ F_i * (θ_i - θ*_i)².
-
-        No per-element normalization — the original EWC paper uses the raw sum.
-        Each parameter gets its own gradient contribution: λ * 2 * F_i * δ_i.
-        Normalizing by 2.6B parameters kills this gradient.
-        """
+        """Raw EWC penalty: λ * Σ F_i * (θ_i - θ*_i)²."""
         ewc_loss = torch.tensor(0.0, device=self.device)
-        if not self.fisher:
+        if not hasattr(self, '_gpu_fisher') or not self._gpu_fisher:
             return ewc_loss
         for name, param in self.model.named_parameters():
-            if name in self.fisher:
-                f = self.fisher[name].to(self.device)
-                p_star = self.prev_params[name].to(self.device)
-                ewc_loss += (f * (param.float() - p_star).pow(2)).sum()
+            if name in self._gpu_fisher:
+                ewc_loss += (
+                    self._gpu_fisher[name] * (param.float() - self._gpu_prev[name]).pow(2)
+                ).sum()
         return ewc_loss * self.config.training.ewc_lambda
 
 
