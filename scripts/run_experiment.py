@@ -66,7 +66,6 @@ def run_method(
     epochs: int = 1,
     batch_size: int = 4,
     max_seq_len: int = 256,
-    lr_base: float = 5e-7,
 ) -> dict:
     """Run one method through all 6 sequential stages on a single GPU."""
     import json
@@ -92,7 +91,7 @@ def run_method(
 
     device = "cuda"
     config = ExperimentConfig()
-    config.plasticity.lr_base = lr_base
+    # All per-method LRs are set in config defaults (tuned via sweeps)
 
     print(f"\n{'#' * 70}")
     print(f"# METHOD: {method.upper()} (lr_base={lr_base})")
@@ -322,13 +321,12 @@ def main(
     n_train: int = 1000,
     epochs: int = 1,
     methods: str = "vanilla,sgn,ewc,lora",
-    lr_base: float = 5e-7,
 ):
     method_list = [m.strip() for m in methods.split(",")]
     print(f"Launching {len(method_list)} methods IN PARALLEL: {method_list}")
-    print(f"Config: n_train={n_train}, epochs={epochs}, lr_base={lr_base}")
+    print(f"Config: n_train={n_train}, epochs={epochs}")
+    print(f"Per-method LRs: SGN/Vanilla=2e-7, EWC=2e-7 (lambda=10), LoRA=1e-6 (rank=8)")
 
-    # Launch all methods in parallel using Modal's .map()
     futures = []
     for method in method_list:
         futures.append(
@@ -336,7 +334,6 @@ def main(
                 method=method,
                 n_train=n_train,
                 epochs=epochs,
-                lr_base=lr_base,
             )
         )
 

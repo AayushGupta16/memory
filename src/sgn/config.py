@@ -32,7 +32,7 @@ class PlasticityConfig:
     lr_plastic: float = 1.0
     lr_crystallized: float = 0.05
     lr_shared: float = 0.3
-    lr_base: float = 5e-7
+    lr_base: float = 2e-7
 
 
 @dataclass
@@ -59,12 +59,12 @@ class TrainingConfig:
     output_dir: str = "outputs"
 
     # LoRA-specific
-    lora_rank: int = 16
-    lora_alpha: int = 32
-    lora_lr: float = 2e-4
+    lora_rank: int = 8
+    lora_alpha: int = 16
+    lora_lr: float = 1e-6
 
     # EWC-specific
-    ewc_lambda: float = 5.0
+    ewc_lambda: float = 10.0
     ewc_lr: float = 2e-7
 
     # KL-specific
