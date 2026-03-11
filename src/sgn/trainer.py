@@ -260,6 +260,89 @@ class EWCTrainer(SGNTrainer):
         return ewc_loss * self.config.training.ewc_lambda
 
 
+class LoRATrainer:
+    """LoRA baseline: low-rank adaptation via peft."""
+
+    def __init__(
+        self,
+        model: PreTrainedModel,
+        tokenizer: PreTrainedTokenizer,
+        config: ExperimentConfig,
+        device: str = "cuda",
+        **kwargs,
+    ):
+        from peft import LoraConfig, get_peft_model
+
+        self.tokenizer = tokenizer
+        self.config = config
+        self.device = device
+
+        lora_config = LoraConfig(
+            r=config.training.lora_rank,
+            lora_alpha=config.training.lora_alpha,
+            target_modules=["q_proj", "v_proj", "k_proj", "o_proj",
+                            "gate_proj", "up_proj", "down_proj"],
+            lora_dropout=0.05,
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        self.model = get_peft_model(model, lora_config)
+        trainable = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in self.model.parameters())
+        print(f"  LoRA: {trainable:,} trainable / {total:,} total ({trainable/total*100:.2f}%)")
+
+        self.optimizer = torch.optim.AdamW(
+            [p for p in self.model.parameters() if p.requires_grad],
+            lr=config.plasticity.lr_base * 10,
+            weight_decay=config.training.weight_decay,
+        )
+
+    def train_stage(
+        self,
+        train_dataloader: DataLoader,
+        stage_config: StageConfig,
+    ) -> dict[str, float]:
+        self.model.train()
+        total_loss = 0.0
+        n_steps = 0
+        accum_steps = stage_config.gradient_accumulation_steps
+
+        for epoch in range(stage_config.epochs):
+            pbar = tqdm(
+                train_dataloader,
+                desc=f"[{stage_config.name}/LoRA] Epoch {epoch + 1}/{stage_config.epochs}",
+            )
+            self.optimizer.zero_grad()
+
+            for step, batch in enumerate(pbar):
+                batch = {k: v.to(self.device) for k, v in batch.items()}
+                outputs = self.model(
+                    input_ids=batch["input_ids"],
+                    attention_mask=batch["attention_mask"],
+                    labels=batch["labels"],
+                )
+                loss = outputs.loss / accum_steps
+                loss.backward()
+
+                if (step + 1) % accum_steps == 0:
+                    torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(),
+                        self.config.training.max_grad_norm,
+                    )
+                    self.optimizer.step()
+                    self.optimizer.zero_grad()
+                    n_steps += 1
+
+                total_loss += loss.item() * accum_steps
+                pbar.set_postfix(loss=f"{total_loss / max(n_steps * accum_steps, 1):.4f}")
+
+        return {"loss": total_loss / max(n_steps * accum_steps, 1), "n_steps": n_steps}
+
+    def merge_and_unload(self) -> PreTrainedModel:
+        """Merge LoRA weights back into base model for evaluation."""
+        return self.model.merge_and_unload()
+
+
 class KLPenaltyTrainer(SGNTrainer):
     """KL penalty baseline: penalizes divergence from reference model."""
 
