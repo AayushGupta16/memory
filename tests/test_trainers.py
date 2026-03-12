@@ -129,13 +129,16 @@ class TestSGNTrainer:
         assert _weights_changed(state_before, model.state_dict())
 
     def test_mask_reduces_weight_movement(self, gpt2_setup, config, stage_cfg):
-        """SGN with low mask values should move weights less than vanilla."""
+        """SGN with low mask values should move weights less than vanilla at same LR."""
         from sgn.lr_modulation import LRMask, LayerMaskConfig
         from sgn.trainer import SGNTrainer, VanillaTrainer
 
         model, tokenizer = gpt2_setup
         state_before = copy.deepcopy(model.state_dict())
         dl = _make_tiny_dataloader(tokenizer)
+
+        # Force same LR for fair comparison
+        config.training.vanilla_lr = config.plasticity.lr_base
 
         # Vanilla run
         vanilla = VanillaTrainer(model, tokenizer, config, device="cpu")

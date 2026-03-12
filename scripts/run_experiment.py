@@ -330,7 +330,7 @@ def main(
     method_list = [m.strip() for m in methods.split(",")]
     print(f"Launching {len(method_list)} methods IN PARALLEL: {method_list}")
     print(f"Config: n_train={n_train}, epochs={epochs}")
-    print(f"Per-method LRs: SGN/Vanilla=1e-7 (5:1 ratio), EWC=1e-7 (λ=5e8), LoRA=5e-8 (rank=4)")
+    print(f"Per-method LRs: SGN=1e-7 (5:1 ratio), Vanilla=5e-8, EWC=5e-8 (λ=5e8), LoRA=5e-8 (rank=4)")
 
     futures = []
     for method in method_list:

@@ -176,7 +176,11 @@ class SGNTrainer(BaseTrainer):
 
 class VanillaTrainer(BaseTrainer):
     """Vanilla fine-tuning: standard AdamW, no protection."""
-    pass
+
+    def _build_optimizer(self) -> torch.optim.Optimizer:
+        params = [p for p in self.model.parameters() if p.requires_grad]
+        lr = self.config.training.vanilla_lr or self.config.plasticity.lr_base
+        return torch.optim.AdamW(params, lr=lr, weight_decay=self.config.training.weight_decay)
 
 
 # ---------------------------------------------------------------------------

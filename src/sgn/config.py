@@ -58,15 +58,17 @@ class TrainingConfig:
     save_every_stage: bool = True
     output_dir: str = "outputs"
 
+    # Per-method LRs (each method's optimal from sweeps)
+    vanilla_lr: float = 5e-8
+
     # LoRA-specific (7K sweep: rank 4, lr 5e-8 was best)
     lora_rank: int = 4
     lora_alpha: int = 8
     lora_lr: float = 5e-8
 
     # EWC-specific (raw sum, no per-element normalization)
-    # Lambda TBD from sweep — calibration showed target ~5e8
     ewc_lambda: float = 5e8
-    ewc_lr: float = 1e-7
+    ewc_lr: float = 5e-8
 
     # KL-specific
     kl_coeff: float = 0.1
