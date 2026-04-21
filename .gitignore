@@ -1,18 +1,37 @@
+# Virtual environments
+.venv/
+*/.venv/
+
+# Python
 __pycache__/
 *.pyc
 *.pyo
-.venv/
 *.egg-info/
 dist/
 build/
+
+# Testing / linting
 .pytest_cache/
 .ruff_cache/
+
+# Outputs and artifacts
 outputs/
 wandb/
+
+# Model weights
 *.pt
 *.bin
 *.safetensors
+*.ckpt
+
+# Secrets
 .env
+
+# OS / editor
 .DS_Store
+.idea/
+.vscode/
+
+# Project-specific
 modal_setup.txt
 uv.lock
